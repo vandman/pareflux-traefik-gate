@@ -89,7 +89,7 @@ rafraîchissement complet. Voir les
 
 ## Installation
 
-L’exemple public utilise la version **v0.1.27**. La configuration statique
+L’exemple public utilise la version **v0.1.28**. La configuration statique
 charge le plugin au démarrage ; la configuration dynamique l’active et le
 rattache aux routes à protéger. Déclarer le plugin seul ne protège aucune route.
 
@@ -135,7 +135,7 @@ experimental:
   plugins:
     parefluxgate:
       moduleName: github.com/vandman/pareflux-traefik-gate
-      version: v0.1.27
+      version: v0.1.28
 ```
 
 Redémarrer Traefik après un changement de version du plugin. Utiliser le

@@ -106,7 +106,7 @@ jobs:
             http://127.0.0.1:18080/.env)" = 403
 
           gateway_ip="$(./scripts/ci-docker.sh network inspect \
-            pareflux-gate-public-test_default \
+            "${COMPOSE_PROJECT_NAME}_front" \
             --format '{{(index .IPAM.Config 0).Gateway}}')"
           ./scripts/ci-docker.sh compose --project-name "$COMPOSE_PROJECT_NAME" \
             -f test/docker-compose.yml exec -T crowdsec cscli decisions add \
