@@ -1,15 +1,3 @@
-<!--
-###############################################################################
-# PareFlux Gate security policy
-# FR: Definit le canal prive et les informations attendues pour signaler une
-#     vulnerabilite sans exposer les utilisateurs du plugin.
-# EN: Defines the private channel and expected information for reporting a
-#     vulnerability without exposing plugin users.
-# Called by: Researchers, users, and GitHub security interface
-# Calls: GitHub private vulnerability reporting and PareFlux maintainers
-###############################################################################
--->
-
 # Security policy
 
 ## Supported versions

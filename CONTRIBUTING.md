@@ -1,4 +1,3 @@
-<!-- FR: Explique comment contribuer sans informations d’infrastructure internes. EN: Explains contributions without internal infrastructure details. Called by: contributors; Calls: GitHub issues and pull requests. -->
 # Contributing to PareFlux Gate
 
 [Français](CONTRIBUTING.FR.md)

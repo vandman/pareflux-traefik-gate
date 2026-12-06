@@ -9,7 +9,8 @@
 ###############################################################################
 services:
   crowdsec:
-    image: crowdsecurity/crowdsec:v1.8.1
+    image: crowdsecurity/crowdsec:v1.8.2@sha256:65b74942f7e7ed5c60fde4ac15fc4ba715904c398c8b16dd451f4907d90347d4
+    networks: [security, egress]
     environment:
       DISABLE_ONLINE_API: "true"
       BOUNCER_KEY_gate: test-gate-key
@@ -24,6 +25,9 @@ services:
       - ./appsec.yaml:/etc/crowdsec/acquis.d/appsec.yaml:ro
     healthcheck:
       test: ["CMD", "cscli", "lapi", "status"]
+      # FR: Le premier démarrage télécharge les collections avant d'ouvrir LAPI.
+      # EN: Cold startup downloads collections before opening LAPI.
+      start_period: 300s
       interval: 5s
       timeout: 5s
       retries: 24
@@ -33,6 +37,7 @@ services:
       context: ..
       dockerfile: test/Dockerfile.traefik
     image: pareflux-gate-traefik:test
+    networks: [front, security]
     command:
       - --api.dashboard=false
       - --ping=true
@@ -64,7 +69,8 @@ services:
         condition: service_healthy
 
   whoami:
-    image: traefik/whoami:v1.12.0
+    image: traefik/whoami:v1.12.0@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44
+    networks: [front]
     labels:
       traefik.enable: "true"
       traefik.http.routers.test.entrypoints: web
@@ -79,6 +85,7 @@ services:
       traefik.http.middlewares.pareflux.plugin.pareflux.forwardedHeadersTrustedIps[0]: 172.16.0.0/12
       traefik.http.middlewares.pareflux.plugin.pareflux.forwardedHeadersTrustedIps[1]: 192.168.0.0/16
       traefik.http.middlewares.pareflux.plugin.pareflux.forwardedHeadersTrustedIps[2]: 10.0.0.0/8
+      traefik.http.middlewares.pareflux.plugin.pareflux.clientTrustedIps[0]: 198.18.255.254/32
       traefik.http.middlewares.pareflux.plugin.pareflux.crowdsecMode: stream
       traefik.http.middlewares.pareflux.plugin.pareflux.crowdsecLapiScheme: http
       traefik.http.middlewares.pareflux.plugin.pareflux.crowdsecLapiHost: crowdsec:8080
@@ -102,6 +109,7 @@ services:
   upload-fixture:
     image: pareflux-gate-traefik:test
     pull_policy: never
+    networks: [front]
     entrypoint: [/usr/local/bin/pareflux-upload-fixture]
     labels:
       traefik.enable: "true"
@@ -116,6 +124,12 @@ services:
     depends_on:
       traefik:
         condition: service_healthy
+
+networks:
+  front: {}
+  security:
+    internal: true
+  egress: {}
 
 volumes:
   crowdsec-data:

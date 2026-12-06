@@ -361,7 +361,7 @@ func (m *dashboardMenu) register(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Replay rejected", 403)
 		return
 	}
-	m.registration.seen[announcement.Nonce] = now.Add(time.Minute)
+	m.registration.seen[announcement.Nonce] = now.Add(2 * time.Minute)
 	m.registration.link = announcement.ControlURL
 	if m.registration.healthURL != healthURL {
 		m.registration.healthURL = healthURL

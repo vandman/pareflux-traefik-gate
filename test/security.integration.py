@@ -182,3 +182,16 @@ try:
 finally:
     client.close()
 print('PASS: 96 stalled sources leave healthy bodies available and release their reader quotas')
+
+# FR: Une IP de confiance reste bloquée par une règle AppSec, pas par une décision IP.
+# EN: A trusted IP remains blocked by an AppSec rule, independently of IP decisions.
+for path, expected in [('/', 200), ('/.env', 403)]:
+    client = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+    try:
+        client.request('GET', path, headers={**headers, 'X-Pareflux-Fixture-Client': '198.18.255.254'})
+        response = client.getresponse()
+        response.read()
+        assert response.status == expected, ('Trusted client AppSec policy', path, response.status)
+    finally:
+        client.close()
+print('PASS: native AppSec remains enforced for trusted IPs')

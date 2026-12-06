@@ -54,14 +54,16 @@ base CrowdSec, pas dans Gate. Après redémarrage, Gate recharge les décisions.
 1. Traefik appelle Gate lorsqu’il est attaché au routeur ou à l’entrypoint.
 2. Gate utilise l’IP du pair réseau ; un en-tête transféré n’est accepté que
    depuis un proxy explicitement approuvé. Un client exempté par
-   `clientTrustedIps` contourne tous les contrôles.
+   `clientTrustedIps` contourne seulement les bans IP ; AppSec continue à inspecter
+   ses requêtes lorsqu’il est activé.
 3. En `stream`/`alone`, Gate cherche l’IP et les plages correspondantes dans son
    magasin. En `live`, il consulte le cache puis LAPI si nécessaire ; `none`
    interroge LAPI à chaque requête. `appsec` ne consulte pas les décisions IP.
 4. Un blocage est prioritaire sur un captcha, même avec des plages superposées.
    Les erreurs de synchronisation suivent la politique configurée.
 5. Si AppSec est activé, Gate lui transmet les métadonnées et le corps limité,
-   sans les cookies ni `Authorization`. Une requête sans corps reste inspectée.
+   avec les cookies et `Authorization` pour le moteur d’inspection de confiance.
+   Une requête sans corps reste inspectée.
 6. Si les contrôles l’autorisent, Traefik transmet la requête à l’application.
 
 ## Pannes et limites
@@ -75,6 +77,23 @@ Les blocages connus non expirés restent appliqués pendant une panne. Les
 clients inconnus sont refusés après le seuil d’échecs et la grâce, par défaut.
 Une vraie saturation du magasin les refuse immédiatement. AppSec applique sa
 propre politique, sans grâce pour les expirations d’inspection.
+
+Les réponses live sans ban sont conservées 60 secondes par défaut ; les
+bans/captchas pendant le minimum du TTL configuré et de leur durée restante.
+Aucune invalidation n’est poussée. Une absence du cache live et toute consultation
+none dépendent de la latence LAPI et sont refusées en cas d’erreur ; stream demande
+la mémoire des instantanés complets. Les options de panne/AppSec participent à
+l’empreinte moteur : des politiques distinctes peuvent doubler les interrogations.
+Un routeur ne peut pas assouplir les décisions de sécurité plus strictes de son
+entrypoint ; les échéances de lecture du transport sont traitées séparément ci-dessous.
+
+AppSec inspecte par défaut un préfixe de 1 Mio et refuse les corps excessifs avec
+HTTP 413 ; l’inspection partielle explicite laisse le reste non inspecté. Lecture
+et inspection partagent 3 secondes. Les requêtes acceptées conservent par défaut
+les échéances serveur (`crowdsecAppsecReadTimeoutSeconds: 0`). Une valeur positive
+les remplace explicitement par une échéance absolue depuis le traitement AppSec
+après contrôles IP. Une inspection expirée interrompt les lectures bloquées si
+`SetReadDeadline` est pris en charge ; sinon les échéances serveur restent nécessaires.
 
 Voir les [limites et politiques précises](security-runtime.FR.md), la
 [référence des options](configuration.FR.md) et la

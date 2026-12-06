@@ -74,10 +74,13 @@ var infoProviders = map[string]*infoProvider{
 	},
 }
 
-// New Initialize captcha client.
+// New validates the provider and template before activating captcha handling.
+// FR: Refuse une configuration invalide avant le premier appel HTTP.
+// EN: Rejects invalid configuration before the first HTTP request.
+// Called by: Gate New and tests; Calls: configuration.GetHTMLTemplate.
 func (c *Client) New(log *slog.Logger, cacheClient *cache.Client, httpClient *http.Client, provider, js, key, response, validate, siteKey, secretKey, remediationCustomHeader, captchaTemplatePath string, gracePeriodSeconds int64) error {
-	c.Valid = provider != ""
-	if !c.Valid {
+	c.Valid = false
+	if provider == "" {
 		return nil
 	}
 	var info *infoProvider
@@ -86,16 +89,23 @@ func (c *Client) New(log *slog.Logger, cacheClient *cache.Client, httpClient *ht
 	} else {
 		info = infoProviders[provider]
 	}
+	if info == nil {
+		return fmt.Errorf("unsupported captcha provider")
+	}
+	html, err := configuration.GetHTMLTemplate(captchaTemplatePath)
+	if err != nil {
+		return fmt.Errorf("captcha template: %w", err)
+	}
 	c.infoProvider = info
 	c.siteKey = siteKey
 	c.secretKey = secretKey
 	c.remediationCustomHeader = remediationCustomHeader
-	html, _ := configuration.GetHTMLTemplate(captchaTemplatePath)
 	c.captchaTemplate = html
 	c.gracePeriodSeconds = gracePeriodSeconds
 	c.log = log
 	c.httpClient = httpClient
 	c.cacheClient = cacheClient
+	c.Valid = true
 	return nil
 }
 

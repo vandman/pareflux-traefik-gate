@@ -136,30 +136,19 @@ func TestHandleBanServeHTTPWithDifferentMethods(t *testing.T) {
 	}
 }
 
-// /////////////////////////////////////////////////////////////////////////////
-// TestStreamFailurePolicy
-// FR: Vérifie que la perte du flux LAPI est ouverte par défaut et ne devient
-//
-//	bloquante qu'avec l'option explicite.
-//
-// EN: Verifies that a lost LAPI stream fails open by default and blocks only
-//
-//	with the explicit option.
-//
-// Called by: go test
-// Calls: shouldBlockOnStreamFailure
-// /////////////////////////////////////////////////////////////////////////////
+// TestStreamFailurePolicy verifies configured startup defaults.
+// FR: Les valeurs du constructeur refusent un client inconnu avant toute synchronisation.
+// EN: Constructor defaults refuse unknown clients before any synchronization.
+// Called by: go test; Calls: CreateConfig, shouldBlockOnStreamFailure.
 func TestStreamFailurePolicy(t *testing.T) {
-
-	t.Cleanup(func() {
-
-	})
-
-	if shouldBlockOnStreamFailure(&Bouncer{}) {
-		t.Fatal("stream failure must fail open by default")
+	cfg := CreateConfig()
+	b := &Bouncer{streamUnreachableBlock: cfg.CrowdsecStreamUnreachableBlock, failureGraceSeconds: cfg.FailureGraceSeconds}
+	if !shouldBlockOnStreamFailure(b) {
+		t.Fatal("configured defaults must block before initial synchronization")
 	}
-	if !shouldBlockOnStreamFailure(&Bouncer{streamUnreachableBlock: true}) {
-		t.Fatal("explicit fail-closed setting must block")
+	b.streamUnreachableBlock = false
+	if shouldBlockOnStreamFailure(b) {
+		t.Fatal("explicit allow-unknown policy must permit startup")
 	}
 }
 
@@ -322,12 +311,14 @@ func TestRemediationMarkerCannotBeForged(t *testing.T) {
 func TestAppsecBodyHandling(t *testing.T) {
 	t.Run("bounded inspection preserves the original body", func(t *testing.T) {
 		var inspected []byte
-		var authorization, cookie, safeHeader string
+		var authorization, cookie, safeHeader, injectedHeader, receivedIP string
 		appsec := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 			inspected, _ = io.ReadAll(req.Body)
 			authorization = req.Header.Get("Authorization")
 			cookie = req.Header.Get("Cookie")
 			safeHeader = req.Header.Get("X-Safe-Metadata")
+			injectedHeader = req.Header.Get("X-Crowdsec-Appsec-Unknown-Flag")
+			receivedIP = req.Header.Get(crowdsecAppsecIPHeader)
 			rw.WriteHeader(http.StatusOK)
 		}))
 		defer appsec.Close()
@@ -339,6 +330,8 @@ func TestAppsecBodyHandling(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer private-token")
 		req.Header.Set("Cookie", "session=private")
 		req.Header.Set("X-Safe-Metadata", "retained")
+		req.Header.Set("X-Crowdsec-Appsec-Unknown-Flag", "injected")
+		req.Header.Set(crowdsecAppsecIPHeader, "203.0.113.99")
 		if err := appsecQuery(bouncer, "192.0.2.1", req); err != nil {
 			t.Fatal(err)
 		}
@@ -353,8 +346,8 @@ func TestAppsecBodyHandling(t *testing.T) {
 		if !bytes.Equal(forwarded, payload) {
 			t.Fatalf("forwarded body = %q, want %q", forwarded, payload)
 		}
-		if authorization != "" || cookie != "" || safeHeader != "retained" {
-			t.Fatalf("unexpected AppSec headers: authorization=%q cookie=%q safe=%q", authorization, cookie, safeHeader)
+		if authorization != "Bearer private-token" || cookie != "session=private" || safeHeader != "retained" || injectedHeader != "" || receivedIP != "192.0.2.1" {
+			t.Fatal("AppSec did not receive the expected inspection headers")
 		}
 	})
 

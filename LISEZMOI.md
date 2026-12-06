@@ -1,5 +1,6 @@
 # PareFlux Gate
 
+
 **Reliez Traefik à CrowdSec pour bloquer les accès malveillants à vos applications web.**
 
 > **Le plugin seul ne constitue pas un système de protection complet.** PareFlux
@@ -70,7 +71,7 @@ pour ce compte CrowdSec ; il n’est pas nécessaire à la détection locale.
 
 | Mode | Source des décisions | Cache | Usage |
 | --- | --- | --- | --- |
-| `stream` | CrowdSec LAPI, instantané complet toutes les 60 secondes par défaut | Magasin IP/plages en mémoire, sans éviction des blocages actifs | Point de départ conseillé pour appliquer les décisions LAPI avec peu de travail par requête |
+| `stream` | CrowdSec LAPI, instantané complet toutes les 60 secondes par défaut | Magasin IP/plages en mémoire, sans éviction des blocages actifs | Recherches locales ; considérer taille du flux, délai et politique de panne |
 | `live` | LAPI si l’IP manque dans le cache | Local ou Redis ; résultat conservé au plus 60 secondes par défaut | Interroger les IP à leur arrivée |
 | `none` | LAPI à chaque requête | Pas de cache de consultation des décisions IP | Exiger une réponse LAPI pour chaque requête ; ce mode ne **désactive pas** la protection |
 | `appsec` | CrowdSec AppSec uniquement | Pas de consultation des décisions IP | Inspecter HTTP lorsque les décisions IP sont déjà appliquées ailleurs ; définir `crowdsecAppsecEnabled: true` |
@@ -78,11 +79,17 @@ pour ce compte CrowdSec ; il n’est pas nécessaire à la détection locale.
 
 AppSec peut compléter les modes de décisions IP en définissant
 `crowdsecAppsecEnabled: true`. Le mode par défaut est `live`, mais l’exemple
-ci-dessous choisit explicitement `stream`.
+ci-dessous choisit explicitement `stream`. Le TTL live sans ban vaut 60 secondes
+par défaut ; celui des bans/captchas est plafonné par leur durée restante. Live
+n’a pas d’invalidation poussée : les changements attendent l’expiration du cache ;
+les absences dépendent de la latence LAPI et sont refusées en cas de panne.
+Stream conserve les décisions locales en panne mais apprend les changements au
+rafraîchissement complet. Voir les
+[compromis et politiques par middleware](docs/security-runtime.FR.md#choisir-live-ou-stream).
 
 ## Installation
 
-L’exemple public utilise la version **v0.1.25**. La configuration statique
+L’exemple public utilise la version **v0.1.27**. La configuration statique
 charge le plugin au démarrage ; la configuration dynamique l’active et le
 rattache aux routes à protéger. Déclarer le plugin seul ne protège aucune route.
 
@@ -128,7 +135,7 @@ experimental:
   plugins:
     parefluxgate:
       moduleName: github.com/vandman/pareflux-traefik-gate
-      version: v0.1.25
+      version: v0.1.27
 ```
 
 Redémarrer Traefik après un changement de version du plugin. Utiliser le
@@ -216,13 +223,30 @@ crowdsecAppsecBodyLimit: 1048576
 ```
 
 La clef AppSec hérite de la clef LAPI dans les modes LAPI sauf remplacement
-explicite. AppSec examine les métadonnées et le corps ; les cookies et
-`Authorization` sont volontairement exclus. Un corps dépassant **1 Mio est
+explicite. AppSec examine les métadonnées et le corps, y compris les cookies et
+`Authorization`. Garder ce moteur de confiance privé et désactiver la journalisation
+des en-têtes sensibles. Un corps dépassant **1 Mio est
 refusé par défaut avec HTTP 413**. Prévoir des
 [exceptions explicites d’envoi](docs/security-runtime.FR.md#inspection-appsec)
 avant activation sur les applications acceptant de gros fichiers. Le budget
 d’inspection est de 3 secondes ; garder un `readTimeout` fini sur l’entrypoint
-Traefik, par exemple 60 secondes, cohérent avec `crowdsecAppsecReadTimeoutSeconds`.
+Traefik, par exemple 60 secondes, adapté à la taille des envois et au débit minimal.
+Le défaut `crowdsecAppsecReadTimeoutSeconds: 0` conserve les échéances serveur
+des requêtes acceptées. Une inspection expirée interrompt les lectures réseau
+bloquées si `SetReadDeadline` est pris en charge ; sinon les échéances serveur
+restent nécessaires. Une valeur positive remplace les échéances du transport et
+peut prolonger une échéance Traefik plus courte ; son échéance absolue du corps
+part du traitement AppSec après les contrôles IP. L’inspection partielle laisse
+le reste de l’envoi non inspecté. Un routeur plus permissif n’assouplit pas les
+décisions de sécurité d’un middleware d’entrypoint plus strict.
+
+Pour les absences du cache live, envisager explicitement `httpTimeoutSeconds: 1`
+ou `2` ; le défaut commun LAPI/CAPI reste 10 secondes. Le
+[guide d’exploitation](docs/security-runtime.FR.md#choisir-live-ou-stream) explique
+le délai de cache, le rafraîchissement stream et les réglages de panne existants.
+HTTP en clair vers LAPI ou AppSec exige un réseau privé isolé de confiance ;
+utiliser TLS vérifié aux frontières non fiables, car clefs et cookies/`Authorization`
+AppSec y transitent.
 
 ### Démonstration complète
 
@@ -280,7 +304,7 @@ seul que les acquisitions de logs ou les règles AppSec fonctionnent.
 | `crowdsecAppsecEnabled` | `false` | Activer l’inspection HTTP |
 | `remediationStatusCode` | `403` | Code de refus d’un ban |
 | `forwardedHeadersTrustedIps` | `[]` | Proxies autorisés à transmettre l’IP du visiteur |
-| `clientTrustedIps` | `[]` | Clients exemptés de **tous** les contrôles Gate |
+| `clientTrustedIps` | `[]` | Clients exemptés des bans IP ; AppSec reste actif |
 
 La [référence complète des options](https://github.com/vandman/pareflux-traefik-gate/blob/main/docs/configuration.FR.md)
 précise les types, valeurs par défaut, fichiers secrets, TLS, Redis et captcha.
@@ -305,7 +329,7 @@ clients inconnus. Voir les [seuils et limites précis](docs/security-runtime.FR.
 
 Les proxies approuvés et les clients exemptés ont des rôles différents :
 `forwardedHeadersTrustedIps` permet de lire l’IP d’origine ; `clientTrustedIps`
-contourne la protection pour l’IP résolue. Ne pas y placer indistinctement des
+contourne les bans IP pour l’IP résolue ; AppSec reste actif lorsqu’il est activé. Ne pas y placer indistinctement des
 réseaux publics. Un routeur NAT ne fournit pas d’en-têtes d’identité HTTP. Les
 routes ayant la même configuration CrowdSec résolue partagent un moteur ; une
 adresse, des identifiants ou des options de moteur différents créent un autre moteur.
@@ -420,3 +444,7 @@ utiliser le [canal de signalement privé](SECURITY.FR.md).
 Dérivé de l’amont Apache-2.0 v1.6.0 ; les attributions et modifications sont décrites dans [UPSTREAM.md](https://github.com/vandman/pareflux-traefik-gate/blob/main/UPSTREAM.md). PareFlux utilise son propre cache TTL Apache-2.0.
 
 Apache-2.0.
+
+L’exemple Compose sépare le trafic applicatif (`front`), les services de sécurité
+(`security`, interne) et la sortie Internet CrowdSec (`egress`). Les variantes
+SQL et Redis rejoignent uniquement `security`, sans port publié.

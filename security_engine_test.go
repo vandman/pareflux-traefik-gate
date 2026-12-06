@@ -14,6 +14,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -108,6 +110,8 @@ func TestEngineReloadIsolationAndRelease(t *testing.T) {
 	cfg.CrowdsecLapiHost = endpoint.Host
 	cfg.CrowdsecLapiKey = "first"
 	cfg.MetricsUpdateIntervalSeconds = 0
+	cfg.LogLevel = "DEBUG"
+	cfg.LogFilePath = filepath.Join(t.TempDir(), "engines.log")
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	defer cancel1()
 	ctx2, cancel2 := context.WithCancel(context.Background())
@@ -131,6 +135,20 @@ func TestEngineReloadIsolationAndRelease(t *testing.T) {
 	h3, err := New(ctx3, http.NotFoundHandler(), cfg, "rotated")
 	if err != nil {
 		t.Fatal(err)
+	}
+	logs, readErr := os.ReadFile(cfg.LogFilePath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if strings.Count(string(logs), "security engine registered:") != 2 || strings.Count(string(logs), "security engine reused:") != 1 {
+		t.Fatal("missing bounded engine diagnostics", string(logs))
+	}
+	fingerprint, fingerprintErr := engineFingerprint(cfg)
+	if fingerprintErr != nil {
+		t.Fatal(fingerprintErr)
+	}
+	if strings.Contains(string(logs), fingerprint) || strings.Contains(string(logs), "X-Api-Key") || strings.Contains(string(logs), "second") {
+		t.Fatal("engine diagnostics leaked configuration")
 	}
 	rotated := h3.(*Bouncer)
 	if rotated.engine == first.engine {
@@ -280,4 +298,80 @@ func TestDiscoveryFingerprintResolvesInheritedAppsecTransport(t *testing.T) {
 	if err != nil || before != after {
 		t.Fatal("inherited options change discovery identity", err)
 	}
+}
+
+// TestStreamHTTPOutageTransitions exercises real request handling around configured thresholds.
+// FR: Le flux conserve les bans actifs ; expiration et politique de panne restent indépendantes.
+// EN: Active bans survive outages; expiration and outage policy remain independent.
+// Called by: go test; Calls: securityTransportBouncer, handleStreamTicker, ServeHTTP, decisionStore.apply.
+func TestStreamHTTPOutageTransitions(t *testing.T) {
+	snapshotHealthy := false
+	b := securityTransportBouncer(t, func(r *http.Request) (*http.Response, error) {
+		if snapshotHealthy {
+			if r.URL.Query().Get("startup") != "true" {
+				t.Error("recovery did not request full snapshot")
+			}
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"new":[{"id":1,"scope":"ip","value":"192.0.2.1","type":"ban","duration":"1h"}]}`)), Request: r}, nil
+		}
+		return &http.Response{StatusCode: 503, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+	})
+	b.crowdsecMode = "stream"
+	b.next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
+	if err := b.engine.decisions.apply(Stream{New: []Decision{{ID: 1, Scope: "ip", Value: "192.0.2.1", Type: "ban", Duration: "1h"}}}, true); err != nil {
+		t.Fatal(err)
+	}
+	check := func(ip string, want int) {
+		t.Helper()
+		r := httptest.NewRequest("GET", "http://protected.example/", nil)
+		r.RemoteAddr = ip + ":1234"
+		w := httptest.NewRecorder()
+		b.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("%s: status=%d want=%d", ip, w.Code, want)
+		}
+	}
+	check("198.51.100.1", 403)
+	atomic.StoreInt64(&b.engine.lastStreamSuccess, time.Now().Add(-time.Duration(b.failureGraceSeconds+10)*time.Second).Unix())
+	atomic.StoreUint32(&b.engine.isCrowdsecStreamHealthy, 1)
+	for n := int64(0); n < b.updateMaxFailure; n++ {
+		handleStreamTicker(b)
+		check("198.51.100.1", 204)
+	}
+	handleStreamTicker(b)
+	check("198.51.100.1", 403)
+	snapshotHealthy = true
+	handleStreamTicker(b)
+	if !crowdsecStreamIsHealthy(b) || atomic.LoadInt64(&b.engine.updateFailure) != 0 || time.Now().Unix()-atomic.LoadInt64(&b.engine.lastStreamSuccess) > 1 {
+		t.Fatal("successful polling did not recover stream health and counters")
+	}
+	check("198.51.100.1", 204)
+	check("192.0.2.1", 403)
+	snapshotHealthy = false
+	handleStreamTicker(b)
+	if atomic.LoadInt64(&b.engine.updateFailure) != 1 {
+		t.Fatal("resumed outage did not restart failure count")
+	}
+	check("198.51.100.1", 204)
+	for atomic.LoadInt64(&b.engine.updateFailure) <= b.updateMaxFailure {
+		handleStreamTicker(b)
+	}
+	// FR: Le seuil d'échecs seul ne termine pas la grâce temporelle.
+	// EN: Exceeding the failure threshold alone does not end the time grace.
+	check("198.51.100.1", 204)
+	atomic.StoreInt64(&b.engine.lastStreamSuccess, time.Now().Add(-time.Duration(b.failureGraceSeconds+10)*time.Second).Unix())
+	check("198.51.100.1", 403)
+	b.streamUnreachableBlock = false
+	check("198.51.100.1", 204)
+	check("192.0.2.1", 403)
+	// FR: Expire l'entrée réelle sans horloge injectable. EN: Expire the real entry without an injectable clock.
+	b.engine.decisions.mu.Lock()
+	for id, d := range b.engine.decisions.byID {
+		d.expires = time.Now().Add(-time.Second)
+		b.engine.decisions.byID[id] = d
+		b.engine.decisions.index[d.prefix][id] = d
+	}
+	b.engine.decisions.mu.Unlock()
+	check("192.0.2.1", 204)
+	b.streamUnreachableBlock = true
+	check("192.0.2.1", 403)
 }

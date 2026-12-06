@@ -136,7 +136,7 @@ func (s *PoolStrategy) getIP(req *http.Request, customHeader string) (string, er
 		return "", nil
 	}
 
-	xff := req.Header.Get(customHeader)
+	xff := strings.Join(req.Header.Values(customHeader), ",")
 
 	xffs := strings.Split(xff, ",")
 

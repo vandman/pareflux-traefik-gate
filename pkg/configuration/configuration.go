@@ -178,7 +178,7 @@ func New() *Config {
 		CrowdsecAppsecBodyLimitAction:          "reject",
 		CrowdsecAppsecBodyExcludedContentTypes: []string{},
 		CrowdsecAppsecTimeoutSeconds:           3,
-		CrowdsecAppsecReadTimeoutSeconds:       60,
+		CrowdsecAppsecReadTimeoutSeconds:       0,
 		CrowdsecAppsecMaxConcurrentPerClient:   4,
 		CrowdsecAppsecScheme:                   "",
 		CrowdsecAppsecHost:                     "crowdsec:7422",
@@ -270,6 +270,11 @@ func GetHTMLTemplate(path string) (*template.Template, error) {
 
 // ValidateParams validate all the param gave by user.
 //
+// ValidateParams checks common security settings before mode-specific credentials.
+// FR: Le mode CAPI conserve les contrôles captcha, AppSec et journalisation.
+// EN: CAPI mode retains captcha, AppSec and logging validation.
+// Called by: Gate New and tests; Calls: template, secret and URL validators.
+//
 //nolint:gocyclo,gocognit
 func ValidateParams(config *Config, log *slog.Logger) error {
 	if err := validateParamsRequired(config); err != nil {
@@ -291,16 +296,6 @@ func ValidateParams(config *Config, log *slog.Logger) error {
 		return err
 	}
 
-	if config.CrowdsecMode == AloneMode {
-		if _, err := GetVariable(config, "CrowdsecCapiMachineID"); err != nil {
-			return err
-		}
-		if _, err := GetVariable(config, "CrowdsecCapiPassword"); err != nil {
-			return err
-		}
-		return nil
-	}
-
 	if config.CaptchaProvider != "" {
 		if _, err := GetVariable(config, "CaptchaSiteKey"); err != nil {
 			return err
@@ -318,19 +313,48 @@ func ValidateParams(config *Config, log *slog.Logger) error {
 		}
 	}
 
+	appsecScheme := config.CrowdsecAppsecScheme
+	if appsecScheme == "" {
+		appsecScheme = config.CrowdsecLapiScheme
+	}
+	if err := validateURL("CrowdsecAppsec", appsecScheme, config.CrowdsecAppsecHost, config.CrowdsecAppsecPath); err != nil {
+		return err
+	}
+	appsecKey, err := GetVariable(config, "CrowdsecAppsecKey")
+	if err != nil {
+		return err
+	}
+	if err = validateParamsAPIKey(strings.TrimSpace(appsecKey), "CrowdsecAppsecKey"); err != nil {
+		return err
+	}
+	if !contains([]string{LogDEBUG, LogINFO, LogWARN, LogERROR}, strings.ToUpper(config.LogLevel)) {
+		return fmt.Errorf("LogLevel should be one of (%s,%s,%s,%s)", LogDEBUG, LogINFO, LogWARN, LogERROR)
+	}
+	if config.LogFilePath != "" {
+		file, err := os.OpenFile(filepath.Clean(config.LogFilePath), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+		if err != nil {
+			return fmt.Errorf("LogFilePath is not writable %w", err)
+		}
+		if err = file.Close(); err != nil {
+			return err
+		}
+	}
+
+	if config.CrowdsecMode == AloneMode {
+		if _, err := GetVariable(config, "CrowdsecCapiMachineID"); err != nil {
+			return err
+		}
+		if _, err := GetVariable(config, "CrowdsecCapiPassword"); err != nil {
+			return err
+		}
+		return nil
+	}
+
 	if err := validateURL("CrowdsecLapi", config.CrowdsecLapiScheme, config.CrowdsecLapiHost, config.CrowdsecLapiPath); err != nil {
 		return err
 	}
 
-	if err := validateURL("CrowdsecAppsec", config.CrowdsecLapiScheme, config.CrowdsecAppsecHost, config.CrowdsecAppsecPath); err != nil {
-		return err
-	}
-
 	lapiKey, err := GetVariable(config, "CrowdsecLapiKey")
-	if err != nil {
-		return err
-	}
-	appsecKey, err := GetVariable(config, "CrowdsecAppsecKey")
 	if err != nil {
 		return err
 	}
@@ -353,14 +377,6 @@ func ValidateParams(config *Config, log *slog.Logger) error {
 		}
 	}
 
-	// Validate CrowdsecAppsecKey if provided
-	if appsecKey != "" {
-		appsecKey = strings.TrimSpace(appsecKey)
-		if err = validateParamsAPIKey(appsecKey, "CrowdsecAppsecKey"); err != nil {
-			return err
-		}
-	}
-
 	// Case https to contact Crowdsec LAPI and certificate must be provided
 	if config.CrowdsecLapiScheme == HTTPS && !config.CrowdsecLapiTLSInsecureVerify {
 		if err = validateParamsTLS(config); err != nil {
@@ -368,17 +384,6 @@ func ValidateParams(config *Config, log *slog.Logger) error {
 		}
 	}
 
-	// Check logging configuration
-	// to upper allow of anycase of log level
-	if !contains([]string{LogDEBUG, LogINFO, LogWARN, LogERROR}, strings.ToUpper(config.LogLevel)) {
-		return fmt.Errorf("LogLevel should be one of (%s,%s,%s,%s)", LogDEBUG, LogINFO, LogWARN, LogERROR)
-	}
-	if config.LogFilePath != "" {
-		_, err = os.OpenFile(filepath.Clean(config.LogFilePath), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
-		if err != nil {
-			return fmt.Errorf("LogFilePath is not writable %w", err)
-		}
-	}
 	return nil
 }
 

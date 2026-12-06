@@ -7,6 +7,7 @@
 ###############################################################################
 services:
   redis:
+    networks: [security]
     image: redis:8.10.3-alpine
     command:
       - sh
@@ -30,6 +31,7 @@ services:
   whoami:
     labels:
       traefik.http.middlewares.pareflux-gate.plugin.parefluxgate.crowdsecMode: live
+      traefik.http.middlewares.pareflux-gate.plugin.parefluxgate.httpTimeoutSeconds: "2"
       traefik.http.middlewares.pareflux-gate.plugin.parefluxgate.redisCacheEnabled: "true"
       traefik.http.middlewares.pareflux-gate.plugin.parefluxgate.redisCacheHost: redis:6379
       traefik.http.middlewares.pareflux-gate.plugin.parefluxgate.redisCachePasswordFile: /run/secrets/redis-password

@@ -45,6 +45,12 @@ func TestDiscoveryRejectsForgeryReplayAndExpiredLinks(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())
 	}
+	menu.registration.mu.Lock()
+	expiry := menu.registration.seen["unique-nonce-0123456789"]
+	menu.registration.mu.Unlock()
+	if expiry.Before(time.Now().Add(90 * time.Second)) {
+		t.Fatal("nonce retention does not cover the complete signature acceptance window")
+	}
 	w = httptest.NewRecorder()
 	menu.ServeHTTP(w, makeRequest("127.0.0.1:1", stamp))
 	if w.Code != 403 {

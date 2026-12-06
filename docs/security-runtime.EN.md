@@ -33,6 +33,50 @@ native read-ahead buffering. Response size is limited to 512 bytes per configure
 slot plus 1 MiB, with a 16 MiB minimum and 256 MiB maximum. An unusually large
 response remains a synchronization error even if its decision count fits.
 
+## Choosing live or stream
+
+`live` avoids transferring a full decision feed but cache misses depend on LAPI
+latency and availability. Clean results remain cached for `defaultDecisionSeconds`
+(60 seconds by default); bans/captchas are cached for the smaller of their
+remaining duration and that setting. At zero, neither bans nor clean
+results are cached. There is no live push invalidation: adding or
+removing a decision does not invalidate an existing cached answer. `none` removes
+this cache delay and requires a LAPI lookup for every request. Existing cache
+hits in `live` continue to work during a LAPI outage; misses refuse on query
+failure, with no configurable live fail-open policy.
+
+`stream` performs local IP/range lookups without waiting for LAPI per request,
+but new or removed bans depend on the next successful full snapshot. It needs
+memory for the complete feed and continues enforcing locally unexpired decisions
+during an outage. Expiration removes the match even without a refresh; the
+unknown-client outage policy then applies independently. Choose according to
+feed size, decision freshness, request load and the required outage policy;
+neither mode removes the separate AppSec dependency when inspection is enabled.
+
+Failure and AppSec options belong to each middleware configuration and also enter
+the engine fingerprint. Different policies can therefore create separate engines
+and duplicate full-snapshot polling even against the same LAPI. A permissive
+router middleware cannot relax a stricter middleware already attached to its
+entrypoint: both execute when their policies differ. Scope distinct policies to
+the appropriate routers or separate entrypoints; identical policies execute once.
+This restriction concerns middleware security decisions, not transport deadlines.
+Engine registration is logged at INFO with the mode and active engine count; reuse
+is logged at DEBUG. Different policies or credentials explain additional engines;
+logs never expose their fingerprint or credentials.
+
+For live traffic, explicitly consider `httpTimeoutSeconds: 1` or `2` to bound
+cache-miss latency (the shared LAPI/CAPI default remains 10 seconds). Keep
+`defaultDecisionSeconds: 60` for a bounded cache delay, or choose `0` when every
+request must query LAPI. For stream, choose `updateIntervalSeconds` for decision
+freshness and use `crowdsecStreamUnreachableBlock` for the required outage behavior.
+AppSec failure settings apply independently; none permits actual security bans.
+
+```yaml
+crowdsecMode: live
+httpTimeoutSeconds: 2
+defaultDecisionSeconds: 60
+```
+
 ## Upstream failures
 
 A refusal during an upstream failure protects traffic when Gate cannot verify
@@ -66,12 +110,13 @@ Do not confuse the configurable ban status with technical 408/413/503 responses.
 | Concurrent body readers | 1024 per Traefik process |
 | Buffered bodies per client | 4 per IPv4 address or IPv6 /64; IPv6 /48 quota is four times that value |
 | Client quota records | At most 4096; idle entries are removed |
-| Post-inspection read deadline | 60 seconds from Gate entry; align with Traefik `respondingTimeouts.readTimeout` |
+| Post-inspection read deadline | `0`: preserve the existing server deadline; explicit positive values override it |
 
 Bodyless requests still receive metadata inspection without consuming the body
 quota. gRPC or WebSocket MIME/Upgrade headers do not exempt a body. Cookies and
-`Authorization` are deliberately not forwarded: rules inspecting their contents,
-including cookie-specific CRS rules, cannot inspect those fields.
+`Authorization` are forwarded to the trusted AppSec engine so rules can inspect
+those fields. Keep AppSec private, protect its transport across untrusted networks,
+and disable sensitive-header logging. Proxy credentials are not forwarded.
 
 One replay buffer uses progressively reserved 8 KiB chunks, up to the body limit
 plus one detection byte. It is released after both AppSec and backend replay
@@ -80,11 +125,21 @@ parallel bodies share a quota behind an IPv4 NAT/CGNAT; adjust
 `crowdsecAppsecMaxConcurrentPerClient` for legitimate parallel uploads while
 considering the global limits.
 
-Inspection expiry returns from the handler, but a wrapped reader that cannot
-be interrupted retains its slot and quota until it actually finishes. Configure
-a **finite Traefik entrypoint read timeout**, for example 60 seconds. Gate
-restores a finite deadline where supported, never a zero deadline; setting
-`crowdsecAppsecReadTimeoutSeconds: 0` leaves Traefik's deadlines untouched.
+By default, `crowdsecAppsecReadTimeoutSeconds: 0` preserves existing Traefik
+read deadlines on accepted requests, including shorter deadlines. Keep a **finite
+Traefik entrypoint read timeout**, for example 60 seconds, suited to upload size
+and minimum transfer speed. On any inspection error, Gate expires
+the read deadline immediately where supported, allowing stalled network readers
+to release their slots, buffers and client quotas before more bytes arrive.
+
+An explicit positive value opts into replacing transport deadlines. Its initial
+deadline covers the inspection budget; an accepted request then gets an absolute
+body deadline measured from AppSec handling after IP checks. It does not restart
+after inspection or per chunk and can extend a shorter server deadline.
+`SetReadDeadline` support is required (including through `Unwrap`). Unsupported
+writers retain server deadlines; the inspection budget still refuses the request,
+but an uninterruptible wrapped reader retains its bounded allocation until its
+read actually ends. Server deadlines remain necessary for this limitation.
 
 Reader admission and buffer bytes are separate bounds. Distributed clients can
 still exhaust all readers (256 IPv4 addresses or 64 IPv6 /48 allocations at
@@ -110,6 +165,10 @@ metadata only. `crowdsecAppsecBodyExcludedContentTypes` defaults to `[]` and is
 ignored; it cannot bypass inspection. Identical entrypoint/router protection
 policies are executed once.
 
+Body exceptions do not bypass AppSec content-type rules. An enabled CRS policy
+can still reject `application/octet-stream`; configure accepted upload MIME types
+in the AppSec ruleset as appropriate for the application.
+
 ## Cache and administration
 
 TTL/Redis accelerates live lookups and captcha results only. Configurations use
@@ -119,8 +178,8 @@ evicting its oldest entry. Beyond that window, a valid cached lookup or captcha
 result may be evicted; active stream bans remain in their separate store.
 
 Before enforcing outage refusals, configure a narrowly scoped, verified
-`clientTrustedIps` management address if needed. It bypasses **all** checks,
-including AppSec. `forwardedHeadersTrustedIps` only permits a real upstream HTTP
+`clientTrustedIps` management address if needed. It bypasses IP bans but remains subject to enabled AppSec inspection and its
+outage policy. `forwardedHeadersTrustedIps` only permits a real upstream HTTP
 proxy to provide visitor identity; it does not exempt its visitors. A NAT router
 is not such a proxy. Never trust arbitrary public networks.
 
@@ -134,7 +193,36 @@ protection middleware's engine options into navigation instances.
 
 Discovery requires a shared key of at least 32 bytes and a private registration
 route restricted to Control. Requests and responses are HMAC signed, timestamped
-and nonce-bound; replayed and expired announcements are rejected. Links expire
+and nonce-bound; replayed and expired announcements are rejected. Nonces remain
+recorded for 120 seconds, covering the full timestamp acceptance window. Links expire
 after 90 seconds without renewal even if an old health probe succeeded. No user
 cookies or SSO credentials are exchanged. See the
 [complete dashboard setup](dashboard-menu.EN.md).
+
+## HTTP and Redis boundaries
+
+LAPI and AppSec HTTP clients refuse redirects; a different destination cannot
+receive their keys or validate an inspection. Plain HTTP exposes LAPI keys and
+AppSec keys, cookies and `Authorization` to the network path. Use it only on an
+isolated, trusted private network; use verified TLS across any untrusted boundary,
+and never expose these endpoints publicly. Each transport allows at most 64
+active connections per destination.
+
+Live/none lookups follow visitor cancellation and engine shutdown. Concurrent
+lookups for one IP share a result; cancellation of a waiting visitor does not
+cancel another visitor's lookup. Each engine allows at most 64 distinct active
+lookups; saturation returns HTTP 503 with `Retry-After: 1`.
+LAPI query failures use the configured refusal status and `TECHNICAL_ISSUE`
+reason; genuine decisions retain the `LAPI` reason and ban/captcha behavior.
+The existing global dropped counter aggregates refusals counted by Gate,
+including LAPI technical refusals, bans and captcha challenges. It has no
+reason-specific breakdown and is not an exhaustive count of every 408/413/503
+returned by the body inspection path.
+When a visitor cancels during a LAPI lookup, that lookup writes no refusal or
+remediation marker and increments no dropped counter. This guarantee does not
+cover earlier cache-hit handling. An upstream HTTP timeout while the visitor remains connected
+still produces a technical refusal.
+
+Redis replies require CRLF and are limited to 1024-byte response lines and
+64 KiB bulk values. Invalid or oversized replies fail the lookup before allocating
+the declared bulk size. The configured Redis failure policy still applies.

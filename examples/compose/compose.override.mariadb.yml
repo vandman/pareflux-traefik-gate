@@ -18,6 +18,7 @@ services:
         condition: service_healthy
 
   mariadb:
+    networks: [security]
     image: mariadb:12.3.2-noble
     environment:
       MARIADB_DATABASE: crowdsec

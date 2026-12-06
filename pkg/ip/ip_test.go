@@ -71,3 +71,26 @@ func TestGetRemoteIPRejectsMalformedTrustedChain(t *testing.T) {
 		t.Fatal("malformed forwarded chain was accepted")
 	}
 }
+
+// TestForwardedHeaderLines preserves wire order across proxy-added header lines.
+// FR: Une ligne fournie par le client ne masque pas celle ajoutée par le proxy approuvé.
+// EN: A client-supplied line cannot hide the line appended by the trusted proxy.
+// Called by: go test; Calls: GetRemoteIP.
+func TestForwardedHeaderLines(t *testing.T) {
+	checker, _ := NewChecker(slog.New(slog.NewTextHandler(io.Discard, nil)), []string{"10.0.0.0/8"})
+	for _, header := range []string{"X-Forwarded-For", "X-Client-Chain"} {
+		r := httptest.NewRequest("GET", "http://example/", nil)
+		r.RemoteAddr = "10.0.0.1:1234"
+		r.Header.Add(header, "192.0.2.99")
+		r.Header.Add(header, "198.51.100.7, 10.0.0.2")
+		value, err := GetRemoteIP(r, &PoolStrategy{Checker: checker}, header)
+		if err != nil || value != "198.51.100.7" {
+			t.Fatalf("incorrect client identity: %s %v", value, err)
+		}
+		r.RemoteAddr = "203.0.113.1:1234"
+		value, err = GetRemoteIP(r, &PoolStrategy{Checker: checker}, header)
+		if err != nil || value != "203.0.113.1" {
+			t.Fatal("untrusted peer injected identity")
+		}
+	}
+}

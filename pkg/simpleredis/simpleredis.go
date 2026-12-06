@@ -107,11 +107,17 @@ func readRedisResponse(reader *bufio.Reader) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	line, err := reader.ReadString('\n')
+	lineBytes, err := reader.ReadSlice('\n')
+	if errors.Is(err, bufio.ErrBufferFull) {
+		return nil, errors.New(RedisIssue)
+	}
 	if err != nil {
 		return nil, err
 	}
-	line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+	if len(lineBytes) > 1024 || !strings.HasSuffix(string(lineBytes), "\r\n") {
+		return nil, errors.New(RedisIssue)
+	}
+	line := string(lineBytes[:len(lineBytes)-2])
 
 	switch prefix {
 	case '+', ':':
@@ -129,7 +135,7 @@ func readRedisResponse(reader *bufio.Reader) ([]byte, error) {
 		if length == -1 {
 			return nil, errors.New(RedisMiss)
 		}
-		if length < 0 {
+		if length < 0 || length > 64<<10 {
 			return nil, errors.New(RedisIssue)
 		}
 		data := make([]byte, length+2)

@@ -8,3 +8,28 @@
 .local/
 coverage.out
 *.prof
+
+/.ci-tools/
+/.badge-venv/
+/.check-venv/
+/reports/
+
+# FR: Documents internes locaux, jamais à commiter ni publier.
+# EN: Local internal documents, never commit or publish.
+/maintainers/benchmarks.EN.md
+
+# FR: Documents internes locaux, jamais à commiter ni publier.
+# EN: Local internal documents, never commit or publish.
+/maintainers/benchmarks.FR.md
+
+# FR: Documents internes locaux, jamais à commiter ni publier.
+# EN: Local internal documents, never commit or publish.
+/maintainers/publication.EN.md
+
+# FR: Documents internes locaux, jamais à commiter ni publier.
+# EN: Local internal documents, never commit or publish.
+/maintainers/publication.FR.md
+
+# FR: Documents internes locaux, jamais à commiter ni publier.
+# EN: Local internal documents, never commit or publish.
+/.local/

@@ -52,14 +52,15 @@ them.
 1. Traefik calls Gate when attached to the router or entrypoint.
 2. Gate uses the network peer IP; forwarded identity is accepted only from an
    explicitly trusted proxy. A client exempted by `clientTrustedIps` bypasses
-   every check.
+   IP bans only; enabled AppSec still inspects its requests.
 3. `stream`/`alone` look up the IP and matching ranges in their decision store.
    `live` checks its cache then LAPI on a miss; `none` queries LAPI every time.
    `appsec` does not consult IP decisions.
 4. A ban takes precedence over captcha, including overlapping ranges.
    Synchronization errors follow the configured failure policy.
-5. When enabled, AppSec receives metadata and the bounded body, excluding cookies
-   and `Authorization`. Bodyless requests are still inspected.
+5. When enabled, AppSec receives metadata and the bounded body, including cookies
+   and `Authorization` for the trusted inspection engine. Bodyless requests are
+   still inspected.
 6. If permitted, Traefik forwards the request to the application.
 
 ## Failures and limits
@@ -72,6 +73,22 @@ Unexpired known bans remain enforced during an outage. Unknown clients are
 refused after the failure threshold and grace by default. Actual store overflow
 refuses them immediately. AppSec has a separate policy; inspection timeouts do
 not receive outage grace.
+
+Live clean answers are cached for 60 seconds by default; ban/captcha answers use
+the smaller of the configured TTL and remaining decision duration. There is no
+push invalidation. Live misses and every none lookup depend on LAPI latency and
+refuse on query errors; stream needs memory for full snapshots. Middleware
+failure/AppSec options enter the engine fingerprint, so distinct policies can
+duplicate polling. A router policy cannot relax stricter entrypoint security
+decisions; transport read deadlines are handled separately as described below.
+
+AppSec defaults to a 1 MiB prefix and HTTP 413 for oversized bodies; explicit
+partial inspection leaves the rest uninspected. Reading and inspection share a
+3-second budget. Accepted requests preserve server deadlines by default
+(`crowdsecAppsecReadTimeoutSeconds: 0`). Positive values explicitly replace them
+with an absolute deadline from AppSec handling after IP checks. On inspection
+expiry Gate interrupts stalled reads where `SetReadDeadline` is supported;
+unsupported writers rely on server deadlines.
 
 See [precise limits and policies](security-runtime.EN.md), the
 [option reference](configuration.EN.md) and

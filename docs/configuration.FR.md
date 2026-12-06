@@ -30,8 +30,8 @@ Copier seulement les réglages nécessaires ; le guide choisit explicitement `st
 | `updateIntervalSeconds` | `int64` | `60` | Secondes entre deux flux ; le mode alone impose 7200 secondes. |
 | `metricsUpdateIntervalSeconds` | `int64` | `600` | Période d’envoi des métriques de remédiation à CrowdSec ; zéro désactive la tâche. |
 | `updateMaxFailure` | `int64` | `3` | Échecs consécutifs du flux tolérés avant l’état en échec ; 0 dès le premier, -1 désactive cette transition. |
-| `defaultDecisionSeconds` | `int64` | `60` | Durée maximale du cache live en secondes, limitée par la durée de décision. |
-| `remediationStatusCode` | `int` | `403` | Code HTTP des blocages de sécurité ; les erreurs techniques utilisent séparément 408, 413 ou 503. |
+| `defaultDecisionSeconds` | `int64` | `60` | TTL live sans ban ; TTL ban/captcha plafonné par la durée restante. Zéro ne cache ni les résultats sans ban ni les bans ; aucune invalidation poussée. |
+| `remediationStatusCode` | `int` | `403` | Code HTTP des bans et refus techniques LAPI ; corps/délais/capacité utilisent indépendamment 408, 413 ou 503. |
 | `httpTimeoutSeconds` | `int64` | `10` | Délai maximal HTTP LAPI/CAPI en secondes. |
 | `streamDecisionCapacity` | `int64` | `262144` | Plafond de décisions actives (maximum 1000000) ; aucune éviction de ban actif, refus en cas de saturation. |
 | `failureGraceSeconds` | `int64` | `60` | Grâce depuis la dernière synchronisation ou inspection AppSec réussie, sous réserve des seuils d’échec. |
@@ -77,7 +77,7 @@ Copier seulement les réglages nécessaires ; le guide choisit explicitement `st
 | `crowdsecAppsecBodyLimitAction` | `string` | `"reject"` | Dépassement : refus 413 ou inspection partielle explicitement autorisée pour ce middleware. |
 | `crowdsecAppsecBodyExceptions` | `[]object` | `[]` | Jusqu’à 32 exceptions de téléversement : host exact, pathRegexp ancrée et méthodes POST/PUT/PATCH. |
 | `crowdsecAppsecBodyExcludedContentTypes` | `[]string` | `[]` | Compatibilité seulement ; ne désactive plus l’inspection. |
-| `crowdsecAppsecReadTimeoutSeconds` | `int64` | `60` | Délai fini du corps après inspection ; aligner avec Traefik, 0 laisse ses échéances intactes. |
+| `crowdsecAppsecReadTimeoutSeconds` | `int64` | `0` | Conserver les échéances serveur des requêtes acceptées ; une valeur positive impose explicitement une échéance absolue depuis le traitement AppSec après contrôles IP. Une inspection expirée interrompt la lecture si SetReadDeadline est pris en charge. |
 | `crowdsecAppsecMaxConcurrentPerClient` | `int64` | `4` | Corps préchargés par IPv4 ou IPv6 /64 ; quota IPv6 /48 quatre fois supérieur. Maximum 64 ; 0 utilise 4 ; requêtes sans corps non comptées. |
 | `crowdsecAppsecTimeoutSeconds` | `int64` | `3` | Budget total de lecture du corps et d’inspection AppSec ; 3 secondes par défaut, 0 utilise aussi 3. |
 
@@ -89,7 +89,7 @@ Copier seulement les réglages nécessaires ; le guide choisit explicitement `st
 | `remediationHeadersCustomName` | `string` | `""` | Marqueur assaini dans la requête interne et la réponse de refus ; le conserver dans les logs pour filtrer les boucles. |
 | `forwardedHeadersCustomName` | `string` | `"X-Forwarded-For"` | En-tête d’IP client utilisé uniquement si le pair immédiat est approuvé. |
 | `forwardedHeadersTrustedIps` | `[]string` | `[]` | IP/CIDR des proxies approuvés ; n’exempte pas leurs visiteurs de protection. |
-| `clientTrustedIps` | `[]string` | `[]` | IP/CIDR clients résolus exemptés de tous les contrôles Gate, dont AppSec. |
+| `clientTrustedIps` | `[]string` | `[]` | IP/CIDR clients résolus exemptés des bans IP ; AppSec reste appliqué lorsqu’il est activé. |
 
 ## Redis
 

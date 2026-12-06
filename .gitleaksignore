@@ -1,0 +1,7 @@
+
+# FR/EN: Fixed WebSocket protocol test nonce, not authentication / Nonce de protocole de test, pas un identifiant
+2b5c6cb984c1d9f9d5d1c977ebc2eebfa390592d:security_appsec_test.go:generic-api-key:39
+
+# FR: Selecteur du faux LAPI de test, sans valeur d'authentification.
+# EN: Synthetic test LAPI selector, not an authentication credential.
+9776edfb7a21894900df238d53d18ef9f1c20231:test/upload-fixture/main.go:generic-api-key:42

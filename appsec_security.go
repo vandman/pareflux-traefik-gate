@@ -211,6 +211,12 @@ func appsecQuery(b *Bouncer, ip string, r *http.Request) error {
 		original := r.Body
 		chunks, reserved, err := readInspectionBody(ctx, original, size, releaseClient)
 		if err != nil {
+			// FR: Le délai réseau peut précéder l'annulation du contexte ; conserver le refus 408.
+			// EN: The network deadline can precede context cancellation; retain the 408 refusal.
+			var timeout net.Error
+			if errors.As(err, &timeout) && timeout.Timeout() {
+				return context.DeadlineExceeded
+			}
 			return err
 		}
 		var n int64
@@ -260,9 +266,14 @@ func appsecQuery(b *Bouncer, ip string, r *http.Request) error {
 	if inspectorBody != nil {
 		request.ContentLength = inspectedLength
 	}
+	// FR: AppSec est un moteur de confiance : les cookies et jetons font partie de l'inspection.
+	// EN: AppSec is a trusted engine: cookies and tokens are included in inspection.
 	for k, values := range r.Header {
+		if strings.HasPrefix(strings.ToLower(k), "x-crowdsec-appsec-") {
+			continue
+		}
 		switch http.CanonicalHeaderKey(k) {
-		case "Authorization", "Cookie", "Proxy-Authorization", "Connection", "Upgrade", "Transfer-Encoding", "Content-Length":
+		case "Proxy-Authorization", "Connection", "Upgrade", "Transfer-Encoding", "Content-Length":
 			continue
 		}
 		for _, v := range values {

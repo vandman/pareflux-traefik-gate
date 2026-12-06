@@ -1,5 +1,6 @@
 # PareFlux Gate
 
+
 **Connect Traefik to CrowdSec to block malicious access to your web applications.**
 
 > **The plugin alone is not a complete protection system.** PareFlux Gate does
@@ -7,7 +8,7 @@
 > service must be available, either already installed or deployed alongside Traefik.
 > **The PareFlux console is optional; the CrowdSec protection source is not.**
 
-**English** · [Français](https://www.github.com/vandman/pareflux-traefik-gate/blob/v0.1.25/LISEZMOI.md) · [Traefik catalog](https://plugins.traefik.io/plugins/6a6da8539dbe8a37899c23c8/pare-flux-gate)
+**English** · [Français](https://www.github.com/vandman/pareflux-traefik-gate/blob/v0.1.27/LISEZMOI.md) · [Traefik catalog](https://plugins.traefik.io/plugins/6a6da8539dbe8a37899c23c8/pare-flux-gate)
 
 PareFlux Gate runs inside Traefik, the service that receives connections to your
 web applications. CrowdSec runs separately: it detects suspicious activity and
@@ -68,7 +69,7 @@ and the feeds enabled for that account; it is not required for local detection.
 
 | Mode | Decision source | Cache | When to use it |
 | --- | --- | --- | --- |
-| `stream` | CrowdSec LAPI, full snapshot every 60 seconds by default | Separate in-memory IP/range store; no active-ban eviction | Recommended starting point for LAPI decisions with low per-request overhead |
+| `stream` | CrowdSec LAPI, full snapshot every 60 seconds by default | Separate in-memory IP/range store; no active-ban eviction | Local lookups; consider feed size, refresh delay and outage policy |
 | `live` | LAPI on cache misses | Local or Redis; results cached for up to 60 seconds by default | Query individual IPs as they arrive |
 | `none` | LAPI on every request | No IP decision lookup cache | Require a fresh LAPI answer for every request; this does **not** disable protection |
 | `appsec` | CrowdSec AppSec only | No IP decision lookup | Use HTTP inspection when another component already enforces IP decisions; set `crowdsecAppsecEnabled: true` |
@@ -76,11 +77,16 @@ and the feeds enabled for that account; it is not required for local detection.
 
 AppSec can complement IP decision modes by setting
 `crowdsecAppsecEnabled: true`. The default mode is `live`; the example below
-explicitly selects `stream`.
+explicitly selects `stream`. Live clean-cache TTL is 60 seconds by default;
+ban/captcha TTL is capped by the remaining decision duration. Live has no push
+invalidation, so changes wait for cache expiry; misses depend on LAPI latency and
+refuse during failures. Stream keeps local decisions through outages but waits
+for full-snapshot refreshes to learn changes. See the
+[mode tradeoffs and per-middleware policies](https://www.github.com/vandman/pareflux-traefik-gate/blob/v0.1.27/docs/security-runtime.EN.md#choosing-live-or-stream).
 
 ## Installation
 
-The public example pins **v0.1.25**. Static configuration loads the plugin at
+The public example pins **v0.1.27**. Static configuration loads the plugin at
 startup; dynamic configuration enables it and attaches it to protected routes.
 Registering the plugin alone does not protect any route.
 
@@ -127,7 +133,7 @@ experimental:
   plugins:
     parefluxgate:
       moduleName: github.com/vandman/pareflux-traefik-gate
-      version: v0.1.25
+      version: v0.1.27
 ```
 
 Restart Traefik after changing the plugin version. Use the existing file
@@ -200,7 +206,7 @@ other application routers to protect them too.
 
 First make IP blocking work. Then enable CrowdSec’s separate AppSec listener
 on port 7422 with its acquisitions and rule collections. The
-[AppSec acquisition example](https://www.github.com/vandman/pareflux-traefik-gate/blob/v0.1.25/examples/compose/appsec.yaml) and the Compose
+[AppSec acquisition example](https://www.github.com/vandman/pareflux-traefik-gate/blob/v0.1.27/examples/compose/appsec.yaml) and the Compose
 `COLLECTIONS` setting show this setup. See also the
 [CrowdSec AppSec guide](https://docs.crowdsec.net/docs/appsec/quickstart/traefik/).
 Do not copy another plugin’s module name or version from that guide.
@@ -214,16 +220,31 @@ crowdsecAppsecBodyLimit: 1048576
 ```
 
 The AppSec key inherits the LAPI key in LAPI modes unless overridden. AppSec
-examines metadata and the body; cookies and `Authorization` are deliberately
-excluded. By default a body over **1 MiB is rejected with HTTP 413**. Configure
-[explicit upload exceptions](https://www.github.com/vandman/pareflux-traefik-gate/blob/v0.1.25/docs/security-runtime.EN.md#appsec-inspection)
+examines metadata and the body, including cookies and `Authorization`. Keep
+this trusted inspection service private and disable logging of sensitive headers. By default a body over **1 MiB is rejected with HTTP 413**. Configure
+[explicit upload exceptions](https://www.github.com/vandman/pareflux-traefik-gate/blob/v0.1.27/docs/security-runtime.EN.md#appsec-inspection)
 before enabling it on applications accepting large uploads. The inspection
 budget is 3 seconds; keep a finite Traefik entrypoint `readTimeout`, for example
-60 seconds, aligned with `crowdsecAppsecReadTimeoutSeconds`.
+60 seconds, suited to upload size and minimum transfer speed. The default
+`crowdsecAppsecReadTimeoutSeconds: 0` preserves server deadlines on accepted
+requests. Expired inspections interrupt stalled network reads where
+`SetReadDeadline` is supported; unsupported writers rely on server deadlines.
+An explicit positive value replaces transport deadlines and may extend a shorter
+Traefik deadline; its absolute body deadline starts at AppSec handling after IP
+checks. Partial inspection leaves the remaining upload bytes uninspected.
+A router policy does not relax the security decisions of a stricter entrypoint
+middleware.
+
+For live cache misses, explicitly consider `httpTimeoutSeconds: 1` or `2`;
+the shared LAPI/CAPI default remains 10 seconds. The
+[operational guide](https://www.github.com/vandman/pareflux-traefik-gate/blob/v0.1.27/docs/security-runtime.EN.md#choosing-live-or-stream) explains
+cache delay, stream refresh and existing failure settings. Plain HTTP to LAPI or
+AppSec requires an isolated trusted private network; use verified TLS across
+untrusted boundaries, since keys and AppSec cookies/`Authorization` cross it.
 
 ### Complete demonstration
 
-The [Compose example](https://www.github.com/vandman/pareflux-traefik-gate/tree/v0.1.25/examples/compose)
+The [Compose example](https://www.github.com/vandman/pareflux-traefik-gate/tree/v0.1.27/examples/compose)
 includes Traefik, CrowdSec, AppSec and Whoami. Obtain the public repository
 once, then start the demonstration:
 
@@ -276,9 +297,9 @@ prove that log acquisition or AppSec rules work.
 | `crowdsecAppsecEnabled` | `false` | Enable HTTP inspection |
 | `remediationStatusCode` | `403` | HTTP status returned for a ban |
 | `forwardedHeadersTrustedIps` | `[]` | Proxies allowed to supply the visitor's IP |
-| `clientTrustedIps` | `[]` | Clients bypassing **all** Gate checks |
+| `clientTrustedIps` | `[]` | Clients exempt from IP bans; AppSec remains active |
 
-The [complete configuration reference](https://www.github.com/vandman/pareflux-traefik-gate/blob/v0.1.25/docs/configuration.EN.md)
+The [complete configuration reference](https://www.github.com/vandman/pareflux-traefik-gate/blob/v0.1.27/docs/configuration.EN.md)
 covers types, defaults, secret files, TLS, Redis and captcha. Names match the
 PareFlux code: an option present in another CrowdSec fork is not necessarily
 available here.
@@ -297,11 +318,11 @@ default, after a successful synchronization. Startup without a successful
 synchronization is blocked. AppSec grace covers only connection establishment
 failures and HTTP 502/503/504 after a successful inspection; inspection timeouts
 and HTTP 500 remain blocking. Exceeding `streamDecisionCapacity` immediately
-refuses unknown clients. See [precise thresholds and limits](https://www.github.com/vandman/pareflux-traefik-gate/blob/v0.1.25/docs/security-runtime.EN.md).
+refuses unknown clients. See [precise thresholds and limits](https://www.github.com/vandman/pareflux-traefik-gate/blob/v0.1.27/docs/security-runtime.EN.md).
 
 Trusted proxies and exempt clients serve different purposes:
 `forwardedHeadersTrustedIps` allows resolving the visitor IP, while
-`clientTrustedIps` bypasses protection for the resolved IP. Do not indiscriminately
+`clientTrustedIps` bypasses IP bans for the resolved IP; enabled AppSec still inspects its requests. Do not indiscriminately
 trust public networks. A NAT router does not supply HTTP identity headers.
 Routes with the same resolved CrowdSec configuration share an engine; changing
 its address, credentials or engine options creates a separate engine.
@@ -321,14 +342,14 @@ its address, credentials or engine options creates a separate engine.
 ## Architecture
 
 Diagrams and detailed explanations are in the separate
-[PareFlux Gate architecture](https://www.github.com/vandman/pareflux-traefik-gate/blob/v0.1.25/docs/architecture.EN.md)
+[PareFlux Gate architecture](https://www.github.com/vandman/pareflux-traefik-gate/blob/v0.1.27/docs/architecture.EN.md)
 document: components, network traffic, HTTP processing and failure decisions.
 
 ## PareFlux console and Traefik dashboard
 
 The protection plugin works without PareFlux Control. The optional dashboard
 integration adds a PareFlux link, a “Connected / Protected” tile and private
-URL exchange with Control. See the [dedicated configuration](https://www.github.com/vandman/pareflux-traefik-gate/blob/v0.1.25/docs/dashboard-menu.EN.md).
+URL exchange with Control. See the [dedicated configuration](https://www.github.com/vandman/pareflux-traefik-gate/blob/v0.1.27/docs/dashboard-menu.EN.md).
 URLs come from deployment configuration; standalone Control displays no ingress
 return link.
 
@@ -406,10 +427,14 @@ alerts, or decisions automatically.
 
 Use the [GitHub repository](https://www.github.com/vandman/pareflux-traefik-gate)
 to report a problem or suggest an improvement. For security vulnerabilities,
-use the [private reporting channel](https://www.github.com/vandman/pareflux-traefik-gate/blob/v0.1.25/SECURITY.md).
+use the [private reporting channel](https://www.github.com/vandman/pareflux-traefik-gate/blob/v0.1.27/SECURITY.md).
 
 ## License
 
-Derived from the Apache-2.0 upstream v1.6.0; original attribution and changes are recorded in [UPSTREAM.md](https://www.github.com/vandman/pareflux-traefik-gate/blob/v0.1.25/UPSTREAM.md). PareFlux uses its own Apache-2.0 TTL cache.
+Derived from the Apache-2.0 upstream v1.6.0; original attribution and changes are recorded in [UPSTREAM.md](https://www.github.com/vandman/pareflux-traefik-gate/blob/v0.1.27/UPSTREAM.md). PareFlux uses its own Apache-2.0 TTL cache.
 
 Apache-2.0.
+
+The Compose example separates application traffic (`front`), security services
+(`security`, internal), and CrowdSec Internet access (`egress`). Database and
+Redis overlays attach only to `security`; they have no published ports.

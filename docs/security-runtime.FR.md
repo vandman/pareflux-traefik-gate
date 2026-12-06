@@ -38,6 +38,56 @@ La réponse est plafonnée à 512 octets par emplacement configuré plus 1 Mio,
 avec un minimum de 16 Mio et un maximum de 256 Mio. Une réponse exceptionnellement
 volumineuse reste une erreur de synchronisation même si le nombre de décisions tient.
 
+## Choisir live ou stream
+
+`live` évite de transférer un flux complet, mais les absences du cache dépendent
+de la latence et de la disponibilité LAPI. Les résultats sans ban sont conservés
+pendant `defaultDecisionSeconds` (60 secondes par défaut) ; les bans/captchas
+pendant le minimum entre leur durée restante et ce réglage. À zéro, ni les bans ni
+les résultats sans ban ne sont mis en cache. Il n’existe
+pas d’invalidation poussée en live : ajouter ou retirer une décision n’invalide
+pas une réponse déjà en cache. `none` supprime ce délai de cache et interroge LAPI
+à chaque requête. Les réponses déjà en cache `live` restent utilisables pendant
+une panne LAPI ; une absence du cache est refusée si la consultation échoue,
+sans option configurable d’ouverture en panne live.
+
+`stream` cherche les IP/plages localement sans attendre LAPI pour chaque requête,
+mais l’application ou le retrait d’un ban dépend du prochain instantané complet
+réussi. Il demande de la mémoire pour tout le flux et continue d’appliquer les
+décisions locales non expirées pendant une panne. L’expiration supprime la
+correspondance même sans rafraîchissement ; la politique de panne pour les
+clients inconnus s’applique alors indépendamment. Choisir selon la taille du
+flux, la fraîcheur requise, la charge et la politique de panne ; AppSec reste une
+dépendance distincte lorsque l’inspection est activée, quel que soit le mode.
+
+Les options de panne et AppSec appartiennent à chaque configuration de middleware
+et participent aussi à l’empreinte du moteur. Des politiques différentes peuvent
+donc créer des moteurs distincts et doubler les interrogations complètes du même
+LAPI. Un middleware permissif de routeur ne peut pas assouplir celui, plus strict,
+déjà attaché à son entrypoint : les deux s’exécutent si leurs politiques diffèrent.
+Limiter les politiques distinctes aux bons routeurs ou à des entrypoints séparés ;
+les politiques identiques ne s’exécutent qu’une fois. Cette restriction concerne
+les décisions de sécurité des middlewares, pas les échéances du transport.
+
+L’enregistrement de moteur est journalisé en INFO avec le mode et le nombre de
+moteurs actifs ; la réutilisation en DEBUG. Des politiques ou identifiants
+différents expliquent des moteurs supplémentaires ; leurs empreintes et
+identifiants ne sont jamais journalisés.
+
+En live, envisager explicitement `httpTimeoutSeconds: 1` ou `2` pour borner la
+latence des absences du cache (le défaut commun LAPI/CAPI reste 10 secondes).
+Garder `defaultDecisionSeconds: 60` pour un délai de cache borné, ou choisir `0`
+pour interroger LAPI à chaque requête. En stream, choisir `updateIntervalSeconds`
+pour la fraîcheur des décisions et `crowdsecStreamUnreachableBlock` pour la
+politique de panne requise. Les réglages de panne AppSec restent indépendants ;
+aucun n’autorise un ban de sécurité réel.
+
+```yaml
+crowdsecMode: live
+httpTimeoutSeconds: 2
+defaultDecisionSeconds: 60
+```
+
 ## Pannes des services amont
 
 Un refus pendant une panne amont protège le trafic lorsque Gate ne peut plus le
@@ -72,13 +122,14 @@ Le code configurable des blocages est distinct des erreurs techniques 408/413/50
 | Lecteurs de corps simultanés | 1024 par processus Traefik |
 | Corps préchargés par client | 4 par adresse IPv4 ou IPv6 /64 ; quota IPv6 /48 quatre fois supérieur |
 | Enregistrements de quota client | Au plus 4096 ; entrées inactives supprimées |
-| Délai de lecture après inspection | 60 secondes depuis l’entrée dans Gate ; aligner avec `respondingTimeouts.readTimeout` de Traefik |
+| Délai de lecture après inspection | `0` : conserver l’échéance serveur existante ; une valeur positive la remplace explicitement |
 
 Les requêtes sans corps restent inspectées sur les métadonnées sans consommer
 le quota de corps. Les en-têtes MIME/Upgrade gRPC ou WebSocket n’exemptent pas
-un corps. Les cookies et `Authorization` ne sont volontairement pas transmis :
-les règles qui examinent leur contenu, notamment les règles CRS sur les cookies,
-ne peuvent pas inspecter ces champs.
+un corps. Les cookies et `Authorization` sont transmis au moteur AppSec de confiance afin
+que les règles inspectent ces champs. Garder AppSec privé, protéger son transport
+sur les réseaux non fiables et désactiver les logs d’en-têtes sensibles. Les
+identifiants de proxy ne sont pas transmis.
 
 Un seul tampon de restitution utilise des blocs de 8 Kio réservés progressivement,
 jusqu’à la limite plus un octet de détection. Il est libéré lorsque les écrivains
@@ -87,11 +138,23 @@ applicative. Quatre corps parallèles partagent le quota derrière un NAT/CGNAT
 IPv4 ; adapter `crowdsecAppsecMaxConcurrentPerClient` aux envois légitimes en
 tenant compte des limites globales.
 
-L’expiration d’inspection rend la main au gestionnaire, mais un lecteur enveloppé
-non interruptible conserve sa place et son quota jusqu’à sa fin réelle. Garder
-un **délai de lecture fini sur l’entrypoint Traefik**, par exemple 60 secondes.
-Gate restaure un délai fini si possible, jamais nul ;
-`crowdsecAppsecReadTimeoutSeconds: 0` laisse les délais de Traefik inchangés.
+Par défaut, `crowdsecAppsecReadTimeoutSeconds: 0` conserve les échéances de
+lecture Traefik des requêtes acceptées, y compris les plus courtes. Garder un
+**délai de lecture fini sur l’entrypoint Traefik**, par exemple 60 secondes,
+adapté à la taille des envois et au débit minimal. À toute erreur
+d’inspection, Gate expire immédiatement la lecture lorsque cela est pris en
+charge : les lecteurs réseau bloqués libèrent places, tampons et quotas clients
+sans attendre de nouveaux octets.
+
+Une valeur positive remplace explicitement les échéances du transport. La
+première couvre le budget d’inspection ; une requête acceptée reçoit ensuite une
+échéance absolue du corps depuis le traitement AppSec après les contrôles IP.
+Elle ne redémarre ni après inspection ni par bloc et peut prolonger une échéance
+serveur plus courte. `SetReadDeadline` doit être pris en charge, y compris via
+`Unwrap`. Sinon les échéances serveur restent en place ; le budget d’inspection
+refuse toujours la requête, mais un lecteur enveloppé non interruptible conserve
+son allocation bornée jusqu’à la fin réelle de sa lecture. Les échéances serveur
+restent nécessaires pour cette limitation.
 
 Le nombre de lecteurs et le budget mémoire sont deux bornes distinctes. Des
 clients distribués peuvent encore saturer les lecteurs (256 adresses IPv4 ou
@@ -118,6 +181,10 @@ limite de corps nulle n’inspecte que les métadonnées.
 `crowdsecAppsecBodyExcludedContentTypes` vaut `[]` et est ignoré ; il ne contourne
 pas l’inspection. Les politiques identiques d’entrypoint et de routeur sont exécutées une fois.
 
+Les exceptions de corps ne contournent pas les règles AppSec sur le type de
+contenu. Une politique CRS activée peut encore refuser `application/octet-stream` ;
+configurer les types MIME d’envoi acceptés dans les règles AppSec selon l’application.
+
 ## Cache et administration
 
 TTL/Redis accélère seulement les consultations live et les captchas. Chaque
@@ -129,7 +196,7 @@ dans leur magasin distinct.
 
 Avant de rendre les pannes bloquantes, prévoir si nécessaire une adresse de
 gestion vérifiée et précisément limitée dans `clientTrustedIps`. Elle contourne
-**tous** les contrôles, AppSec compris. `forwardedHeadersTrustedIps` permet
+les bans IP mais reste soumise à AppSec et à sa politique de panne lorsqu’il est activé. `forwardedHeadersTrustedIps` permet
 seulement à un véritable proxy HTTP amont de fournir l’identité du visiteur ;
 cela n’exempte pas ses visiteurs. Un routeur NAT n’est pas un tel proxy. Ne
 jamais approuver indistinctement des réseaux publics.
@@ -145,7 +212,39 @@ dans les instances de navigation.
 
 La découverte exige une clef partagée d’au moins 32 octets et une route privée
 d’enregistrement réservée à Control. Les requêtes et réponses sont signées par
-HMAC, horodatées et liées à un nonce ; les annonces rejouées ou expirées sont
+HMAC, horodatées et liées à un nonce conservé 120 secondes ; les annonces rejouées ou expirées sont
 refusées. Les liens expirent après 90 secondes sans renouvellement même si une
 ancienne sonde a réussi. Aucun cookie utilisateur ni identifiant SSO n’est échangé.
 Voir la [configuration complète du dashboard](dashboard-menu.FR.md).
+
+## Frontières HTTP et Redis
+
+HTTP en clair expose les clefs LAPI et les clefs AppSec, cookies et
+`Authorization` au trajet réseau. Le réserver à un réseau privé isolé et de
+confiance ; utiliser TLS vérifié à toute frontière non fiable et ne jamais
+exposer ces endpoints publiquement.
+
+Les clients HTTP LAPI et AppSec refusent les redirections ; une autre destination
+ne peut recevoir leurs clefs ni valider une inspection. Chaque transport autorise
+au maximum 64 connexions actives par destination.
+
+Les consultations live/none respectent l’annulation du visiteur et l’arrêt du
+moteur. Les consultations simultanées d’une même IP partagent leur résultat ;
+l’annulation d’un visiteur en attente n’arrête pas la consultation d’un autre.
+Chaque moteur autorise au maximum 64 consultations distinctes actives ; la
+saturation retourne HTTP 503 avec `Retry-After: 1`.
+Les erreurs de consultation LAPI utilisent le statut de refus configuré et la
+raison `TECHNICAL_ISSUE` ; les décisions réelles gardent la raison `LAPI` et leur
+comportement ban/captcha. Le compteur global existant agrège les refus comptés
+par Gate, dont les refus techniques LAPI, bans et défis captcha. Il ne ventile
+pas les raisons et ne recense pas exhaustivement tous les 408/413/503 du chemin
+d’inspection des corps. Si le visiteur annule pendant une
+consultation LAPI, celle-ci ne produit ni refus ni marqueur de remédiation et
+n’incrémente pas ce compteur. Cette garantie ne couvre pas le traitement
+antérieur d’une réponse trouvée en cache. Un timeout HTTP amont
+avec un visiteur toujours connecté produit encore un refus technique.
+
+Les réponses Redis exigent CRLF et sont limitées à des lignes de 1024 octets et
+des valeurs bulk de 64 Kio. Les réponses invalides ou excessives font échouer la
+consultation avant l’allocation de la taille bulk annoncée. La politique de panne
+Redis configurée reste applicable.

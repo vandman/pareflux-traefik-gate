@@ -31,8 +31,8 @@ Copy only the settings you need; the installation guide sets `stream` explicitly
 | `updateIntervalSeconds` | `int64` | `60` | Stream refresh seconds; alone mode overrides this with 7200 seconds. |
 | `metricsUpdateIntervalSeconds` | `int64` | `600` | Remediation metrics reporting interval to CrowdSec; zero disables the worker. |
 | `updateMaxFailure` | `int64` | `3` | Allowed consecutive stream update failures before unhealthy; 0 means first failure, -1 disables that transition. |
-| `defaultDecisionSeconds` | `int64` | `60` | Maximum live cache lifetime in seconds, bounded by the decision duration. |
-| `remediationStatusCode` | `int` | `403` | HTTP status for security bans; technical errors use 408, 413 or 503 independently. |
+| `defaultDecisionSeconds` | `int64` | `60` | Live clean-result TTL; ban/captcha TTL is capped by remaining duration. Zero does not cache clean results or bans; no push invalidation. |
+| `remediationStatusCode` | `int` | `403` | HTTP status for bans and LAPI technical refusals; body/deadline/capacity errors use 408, 413 or 503 independently. |
 | `httpTimeoutSeconds` | `int64` | `10` | LAPI/CAPI HTTP timeout in seconds. |
 | `streamDecisionCapacity` | `int64` | `262144` | Active decision limit (maximum 1000000); no active-ban eviction, fail closed on overflow. |
 | `failureGraceSeconds` | `int64` | `60` | Grace after the last successful stream synchronization or AppSec inspection, subject to failure thresholds. |
@@ -78,7 +78,7 @@ Copy only the settings you need; the installation guide sets `stream` explicitly
 | `crowdsecAppsecBodyLimitAction` | `string` | `"reject"` | Oversize policy: reject with 413, or explicit partial inspection for this middleware. |
 | `crowdsecAppsecBodyExceptions` | `[]object` | `[]` | Up to 32 partial-inspection upload exceptions: exact host, anchored pathRegexp and POST/PUT/PATCH methods. |
 | `crowdsecAppsecBodyExcludedContentTypes` | `[]string` | `[]` | Compatibility only; no longer bypasses inspection. |
-| `crowdsecAppsecReadTimeoutSeconds` | `int64` | `60` | Finite body deadline after inspection; align with Traefik, 0 leaves deadlines untouched. |
+| `crowdsecAppsecReadTimeoutSeconds` | `int64` | `0` | Preserve server deadlines on accepted requests; positive values explicitly override with an absolute body deadline from AppSec handling after IP checks. Expired inspections interrupt reads where SetReadDeadline is supported. |
 | `crowdsecAppsecMaxConcurrentPerClient` | `int64` | `4` | Buffered bodies per IPv4 or IPv6 /64; IPv6 /48 allows four times this quota. Maximum 64; 0 uses 4; bodyless requests are not counted. |
 | `crowdsecAppsecTimeoutSeconds` | `int64` | `3` | Total budget for body reading and AppSec inspection; default 3 seconds, 0 also uses 3. |
 
@@ -90,7 +90,7 @@ Copy only the settings you need; the installation guide sets `stream` explicitly
 | `remediationHeadersCustomName` | `string` | `""` | Sanitized internal request and rejection-response marker; retain it in access logs to support loop filtering. |
 | `forwardedHeadersCustomName` | `string` | `"X-Forwarded-For"` | Header used for client identity only when the immediate peer is trusted. |
 | `forwardedHeadersTrustedIps` | `[]string` | `[]` | Trusted proxy IPs/CIDRs; these do not exempt visitors from protection. |
-| `clientTrustedIps` | `[]string` | `[]` | Resolved client IPs/CIDRs bypassing all Gate checks, including AppSec. |
+| `clientTrustedIps` | `[]string` | `[]` | Resolved client IPs/CIDRs exempt from IP bans; enabled AppSec remains enforced. |
 
 ## Redis
 

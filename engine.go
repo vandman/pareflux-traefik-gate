@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"reflect"
 	"strings"
@@ -27,6 +28,8 @@ type engineState struct {
 	cancel                  context.CancelFunc
 	ready                   chan struct{}
 	initErr                 error
+	liveMutex               sync.Mutex
+	liveQueries             map[string]*liveQuery
 	refs                    int
 	lastAppsecSuccess       int64
 	appsecFailures          int64
@@ -121,7 +124,14 @@ func acquireEngine(ctx context.Context, b *Bouncer, cfg *configuration.Config) e
 		engines.values[key] = owner
 	}
 	owner.engine.refs++
+	activeEngines := len(engines.values)
+	references := owner.engine.refs
 	engines.Unlock()
+	if fresh {
+		b.log.Info(fmt.Sprintf("security engine registered: mode=%s active=%d; distinct policies or credentials require separate engines", b.crowdsecMode, activeEngines))
+	} else {
+		b.log.Debug(fmt.Sprintf("security engine reused: mode=%s references=%d active=%d", b.crowdsecMode, references, activeEngines))
+	}
 	b.engine = owner.engine
 	b.cacheClient = owner.cacheClient
 	var once sync.Once

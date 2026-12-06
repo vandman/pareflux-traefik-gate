@@ -1,15 +1,3 @@
-<!--
-###############################################################################
-# Public pull request template
-# FR: Cadre la verification des contributions publiques avant leur integration
-#     dans le depot GitLab principal et leur prochaine publication stable.
-# EN: Frames public contribution verification before integration into the
-#     primary GitLab repository and the next stable publication.
-# Called by: GitHub pull request creation
-# Calls: GitHub Actions and PareFlux maintainer review
-###############################################################################
--->
-
 ## Purpose / Objectif
 
 <!-- EN: Explain the problem and why this change is appropriate. -->
@@ -17,21 +5,23 @@
 
 ## Changes / Modifications
 
-<!-- Describe the behavior changed by this pull request. -->
+<!-- EN: Describe the behavior changed by this pull request. -->
+<!-- FR : Décrire le comportement modifié par cette contribution. -->
 
 ## Validation
 
-- [ ] `gofmt` produces no changes.
-- [ ] Go vet, race tests, and license checks pass.
-- [ ] The real Traefik/CrowdSec Compose test passes when runtime behavior changes.
-- [ ] New or changed behavior has tests.
-- [ ] Documentation is updated in English and French when applicable.
-- [ ] No secret, credential, private address, or identifying data is included.
-- [ ] Third-party code and dependencies are Apache-2.0-compatible and attributed.
+- [ ] `gofmt` produces no changes. / `gofmt` ne produit aucune modification.
+- [ ] Go vet, race tests, and license checks pass. / Go vet, les tests de concurrence et les contrôles de licence passent.
+- [ ] The real Traefik/CrowdSec Compose test passes when runtime behavior changes. / Le test Compose réel Traefik/CrowdSec passe lorsque le comportement d’exécution change.
+- [ ] New or changed behavior has tests. / Les comportements nouveaux ou modifiés sont testés.
+- [ ] Documentation is updated in English and French when applicable. / La documentation est actualisée en anglais et en français lorsque nécessaire.
+- [ ] No secret, credential, private address, or identifying data is included. / Aucun secret, identifiant, adresse privée ou donnée identifiante n’est inclus.
+- [ ] Third-party code and dependencies are Apache-2.0-compatible and attributed. / Les codes et dépendances tiers sont compatibles Apache-2.0 et leurs auteurs sont mentionnés.
 
 ## Security impact / Impact securite
 
-<!-- Cover trusted client identity, cache state, and fail-safe behavior where relevant. -->
+<!-- EN: Cover trusted client identity, cache state, and fail-safe behavior where relevant. -->
+<!-- FR : Préciser, si nécessaire, l’identité client de confiance, l’état du cache et le comportement en cas d’échec. -->
 
 ## Integration note / Note d'integration
 

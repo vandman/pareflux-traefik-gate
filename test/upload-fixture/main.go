@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +28,32 @@ var streamCalls = struct {
 // Called by: HTTP server; Calls: MaxBytesReader, io.Copy, JSON.
 func receive(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
+	// FR: Faux LAPI réservé aux mesures isolées du chemin live et de ses délais.
+	// EN: Synthetic LAPI only for isolated live-path and timeout measurements.
+	if r.URL.Path == "/v1/decisions" {
+		key := r.Header.Get("X-Api-Key")
+		streamCalls.Lock()
+		streamCalls.counts[key]++
+		streamCalls.Unlock()
+		switch {
+		case strings.HasPrefix(key, "fixture-live-blackhole"):
+			<-r.Context().Done()
+			return
+		case strings.HasPrefix(key, "fixture-live-200ms"): // gitleaks:allow -- synthetic timing selector / selecteur de latence fictif
+			select {
+			case <-time.After(200 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasPrefix(key, "fixture-live-ban") {
+			io.WriteString(w, `[{"type":"ban","duration":"1h"}]`)
+		} else {
+			io.WriteString(w, "null")
+		}
+		return
+	}
 	if r.URL.Path == "/v1/decisions/stream" {
 		streamCalls.Lock()
 		streamCalls.counts[r.Header.Get("X-Api-Key")]++
@@ -66,6 +93,16 @@ func receive(w http.ResponseWriter, r *http.Request) {
 // EN: No receiver port is published on the host.
 // Called by: container entrypoint; Calls: bounded HTTP server.
 func main() {
-	server := &http.Server{Addr: ":8080", Handler: http.HandlerFunc(receive), ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, MaxHeaderBytes: 16 << 10}
+	readTimeout := 10 * time.Second
+	// FR: Le banc peut relever le délai backend pour mesurer celui de Gate sans le masquer.
+	// EN: The harness can raise the backend deadline to measure Gate's deadline independently.
+	if value := os.Getenv("PAREFLUX_FIXTURE_READ_TIMEOUT"); value != "" {
+		var err error
+		readTimeout, err = time.ParseDuration(value)
+		if err != nil || readTimeout <= 0 || readTimeout > 10*time.Minute {
+			log.Fatal("invalid fixture read timeout")
+		}
+	}
+	server := &http.Server{Addr: ":8080", Handler: http.HandlerFunc(receive), ReadHeaderTimeout: 3 * time.Second, ReadTimeout: readTimeout, WriteTimeout: readTimeout, MaxHeaderBytes: 16 << 10}
 	log.Fatal(server.ListenAndServe())
 }

@@ -5,11 +5,15 @@
 package pareflux_traefik_gate
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
+	"fmt"
 	"github.com/vandman/pareflux-traefik-gate/pkg/configuration"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -338,4 +342,335 @@ func TestInspectionRestoresFiniteReadDeadline(t *testing.T) {
 		t.Fatal("finite deadline lost", w.deadlines)
 	}
 	waitInspectionBytes(t, 0)
+}
+
+// TestDefaultInspectionPreservesReadDeadline checks both supported and unsupported writers.
+// FR: Une requête acceptée avec le réglage par défaut conserve les échéances du serveur.
+// EN: An accepted request with the default setting preserves server deadlines.
+// Called by: go test; Calls: CreateConfig, handleNextServeHTTP, waitInspectionBytes.
+func TestDefaultInspectionPreservesReadDeadline(t *testing.T) {
+	cfg := CreateConfig()
+	if cfg.CrowdsecAppsecReadTimeoutSeconds != 0 || cfg.HTTPTimeoutSeconds != 10 {
+		t.Fatal("unexpected timeout defaults")
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.Copy(io.Discard, r.Body); w.WriteHeader(200) }))
+	defer upstream.Close()
+	for _, supported := range []bool{true, false} {
+		b := testAppsecBouncer(t, upstream.URL, 1024)
+		b.appsecEnabled = true
+		b.appsecReadTimeout = time.Duration(cfg.CrowdsecAppsecReadTimeoutSeconds) * time.Second
+		b.next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.Copy(io.Discard, r.Body); w.WriteHeader(200) })
+		recorder := httptest.NewRecorder()
+		deadlines := &deadlineRecorder{ResponseRecorder: recorder}
+		var w http.ResponseWriter = recorder
+		if supported {
+			w = deadlines
+		}
+		b.handleNextServeHTTP(w, httptest.NewRequest("POST", "http://example/", strings.NewReader("test")), "192.0.2.1")
+		if recorder.Code != 200 || len(deadlines.deadlines) != 0 {
+			t.Fatalf("supported=%t status=%d deadlines=%v", supported, recorder.Code, deadlines.deadlines)
+		}
+		waitInspectionBytes(t, 0)
+	}
+}
+
+// TestStalledNetworkInspectionReleasesQuotas checks real HTTP body mutexes and HTTP/2 streams.
+// FR: Le client ne termine pas son corps avant la restitution des lecteurs et quotas.
+// EN: The client does not finish its body before readers and quotas are released.
+// Called by: go test; Calls: handleNextServeHTTP, httptest TLS server, native HTTP transport.
+func TestStalledNetworkInspectionReleasesQuotas(t *testing.T) {
+	for _, h2 := range []bool{false, true} {
+		for _, explicit := range []time.Duration{0, time.Minute} {
+			t.Run(fmt.Sprintf("http2=%t/explicit=%s", h2, explicit), func(t *testing.T) {
+				waitInspectionBytes(t, 0)
+				b := &Bouncer{appsecEnabled: true, appsecBodyLimit: 1024, appsecTimeout: 80 * time.Millisecond, appsecReadTimeout: explicit, appsecMaxConcurrentPerClient: 4}
+				b.next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("stalled prefix reached backend") })
+				server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { b.handleNextServeHTTP(w, r, "192.0.2.21") }))
+				server.EnableHTTP2 = h2
+				server.StartTLS()
+				defer server.Close()
+				var response *http.Response
+				if !h2 {
+					// FR: Le pair brut reste ouvert après le refus, sans annulation automatique du transport client.
+					// EN: The raw peer remains open after refusal, without automatic client transport cancellation.
+					conn, err := tls.Dial("tcp", server.Listener.Addr().String(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer conn.Close()
+					if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: example\r\nContent-Length: 1024\r\n\r\nx"); err != nil {
+						t.Fatal(err)
+					}
+					response, err = http.ReadResponse(bufio.NewReader(conn), nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					client := server.Client()
+					client.Timeout = 2 * time.Second
+					reader, writer := io.Pipe()
+					defer writer.Close()
+					request, err := http.NewRequest("POST", server.URL, reader)
+					if err != nil {
+						t.Fatal(err)
+					}
+					request.ContentLength = 1024
+					go func() { _, _ = writer.Write([]byte("x")) }()
+					response, err = client.Do(request)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				defer response.Body.Close()
+				if response.StatusCode != http.StatusRequestTimeout || (response.ProtoMajor == 2) != h2 {
+					t.Fatalf("status=%d protocol=%s", response.StatusCode, response.Proto)
+				}
+				waitInspectionBytes(t, 0)
+
+				until := time.Now().Add(time.Second)
+				for {
+					inspectionClients.Lock()
+					remaining := len(inspectionClients.counts)
+					inspectionClients.Unlock()
+					if remaining == 0 && len(inspectionReads) == 0 {
+						break
+					}
+					if time.Now().After(until) {
+						t.Fatalf("retained readers=%d client quotas=%d", len(inspectionReads), remaining)
+					}
+					time.Sleep(time.Millisecond)
+				}
+			})
+		}
+	}
+}
+
+// TestDefaultInspectionPreservesShorterServerDeadline checks accepted partial uploads over HTTP/1 and HTTP/2.
+// FR: Une échéance serveur courte interrompt la suite du corps après inspection dans les deux protocoles.
+// EN: A short server deadline interrupts the body tail after inspection in both protocols.
+// Called by: go test; Calls: handleNextServeHTTP, native HTTP transports, server body reader.
+func TestDefaultInspectionPreservesShorterServerDeadline(t *testing.T) {
+	for _, h2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("http2=%t", h2), func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.Copy(io.Discard, r.Body); w.WriteHeader(200) }))
+			defer upstream.Close()
+			b := testAppsecBouncer(t, upstream.URL, 4)
+			b.appsecEnabled = true
+			b.appsecReadTimeout = 0
+			b.appsecTimeout = time.Second
+			b.appsecBodyLimitAction = "partial"
+			readError := make(chan error, 1)
+			b.next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, err := io.Copy(io.Discard, r.Body)
+				readError <- err
+				w.WriteHeader(200)
+			})
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { b.handleNextServeHTTP(w, r, "192.0.2.22") }))
+			server.Config.ReadTimeout = 250 * time.Millisecond
+			server.EnableHTTP2 = h2
+			if h2 {
+				server.StartTLS()
+			} else {
+				server.Start()
+			}
+			defer server.Close()
+			started := time.Now()
+			requestDone := make(chan error, 1)
+			if h2 {
+				reader, writer := io.Pipe()
+				defer writer.Close()
+				request, err := http.NewRequest("POST", server.URL, reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				request.ContentLength = 6
+				client := server.Client()
+				client.Timeout = 2 * time.Second
+				go func() {
+					response, err := client.Do(request)
+					if err == nil {
+						if response.ProtoMajor != 2 || response.StatusCode != 200 {
+							t.Errorf("status=%d protocol=%s", response.StatusCode, response.Proto)
+						}
+						response.Body.Close()
+					}
+					requestDone <- err
+				}()
+				if _, err := io.WriteString(writer, "12345"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				conn, err := net.Dial("tcp", server.Listener.Addr().String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				if _, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: example\r\nContent-Length: 6\r\n\r\n12345"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case err := <-readError:
+				if err == nil {
+					t.Fatal("stalled tail unexpectedly completed")
+				}
+				if elapsed := time.Since(started); elapsed < 150*time.Millisecond || elapsed > time.Second {
+					t.Fatal("server deadline replaced", elapsed)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("server deadline extended")
+			}
+			if h2 {
+				if err := <-requestDone; err != nil {
+					t.Fatal(err)
+				}
+			}
+			waitNetworkInspectionRelease(t)
+		})
+	}
+}
+
+// waitNetworkInspectionRelease waits for reader, memory and client accounting to return to baseline.
+// FR: La libération doit se terminer pendant que le pair de test reste ouvert.
+// EN: Cleanup must finish while the test peer remains open.
+// Called by: network regression tests; Calls: atomic counters, client quota mutex.
+func waitNetworkInspectionRelease(t *testing.T) {
+	t.Helper()
+	until := time.Now().Add(time.Second)
+	for {
+		inspectionClients.Lock()
+		clients := len(inspectionClients.counts)
+		inspectionClients.Unlock()
+		bytes := atomic.LoadInt64(&inspectionBytes)
+		readers := len(inspectionReads)
+		if bytes == 0 && readers == 0 && clients == 0 {
+			return
+		}
+		if time.Now().After(until) {
+			t.Fatalf("retained readers=%d bytes=%d clients=%d", readers, bytes, clients)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestPartialInspectionUpstreamTimeoutReleasesStalledTail preserves 503 and completes cleanup before peer closure.
+// FR: Un timeout AppSec après préfixe partiel interrompt aussi la fermeture du corps réseau original.
+// EN: An AppSec timeout after a partial prefix also interrupts original network body closure.
+// Called by: go test; Calls: handleNextServeHTTP, real HTTP AppSec and raw client.
+func TestPartialInspectionUpstreamTimeoutReleasesStalledTail(t *testing.T) {
+	for _, explicit := range []time.Duration{0, time.Minute} {
+		t.Run(explicit.String(), func(t *testing.T) {
+			inspected := make(chan struct{})
+			release := make(chan struct{})
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.Copy(io.Discard, r.Body); close(inspected); <-release }))
+			defer upstream.Close()
+			defer close(release)
+			b := testAppsecBouncer(t, upstream.URL, 4)
+			b.appsecEnabled = true
+			b.appsecBodyLimitAction = "partial"
+			b.appsecTimeout = 80 * time.Millisecond
+			b.appsecReadTimeout = explicit
+			b.next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("failed inspection reached backend") })
+			done := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { b.handleNextServeHTTP(w, r, "192.0.2.23"); close(done) }))
+			defer server.Close()
+			conn, err := net.Dial("tcp", server.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			conn.SetDeadline(time.Now().Add(2 * time.Second))
+			if _, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: example\r\nContent-Length: 1024\r\n\r\n12345"); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-inspected:
+			case <-time.After(time.Second):
+				t.Fatal("AppSec never received prefix")
+			}
+			response, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			if response.StatusCode != http.StatusServiceUnavailable {
+				t.Fatal("upstream timeout status changed", response.StatusCode)
+			}
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("replay close blocked on stalled tail")
+			}
+			waitNetworkInspectionRelease(t)
+		})
+	}
+}
+
+// inspectionReadProbe signals the next original-body read after the first byte arrived.
+// FR: Le test annule pendant la lecture réseau de la suite du préfixe.
+// EN: The test cancels during the network read of the remaining prefix.
+// Called by: cancellation regression; Calls: original request body Read and Close.
+type inspectionReadProbe struct {
+	io.ReadCloser
+	started chan struct{}
+	reads   int
+}
+
+// Read reports the second read entry without replacing the real network body reader.
+// FR: Le premier octet est réellement lu avant le signal d'admission de la lecture suivante.
+// EN: The first byte is actually read before signaling entry into the next read.
+// Called by: readInspectionBody; Calls: original body Read; returns its byte count and error.
+func (p *inspectionReadProbe) Read(data []byte) (int, error) {
+	if p.reads == 1 {
+		close(p.started)
+	}
+	p.reads++
+	return p.ReadCloser.Read(data)
+}
+
+// TestNetworkInspectionCancellationReleasesOpenPeer cancels a real body read while its client remains connected.
+// FR: L'annulation intervient après admission du lecteur, sans fermer la connexion cliente.
+// EN: Cancellation occurs after reader admission without closing the client connection.
+// Called by: go test; Calls: handleNextServeHTTP, context cancellation, raw client.
+func TestNetworkInspectionCancellationReleasesOpenPeer(t *testing.T) {
+	cancelReady := make(chan context.CancelFunc, 1)
+	readStarted := make(chan struct{})
+	b := &Bouncer{appsecEnabled: true, appsecBodyLimit: 1024, appsecTimeout: time.Second, appsecMaxConcurrentPerClient: 4}
+	b.next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("canceled inspection reached backend") })
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		r.Body = &inspectionReadProbe{ReadCloser: r.Body, started: readStarted}
+		cancelReady <- cancel
+		b.handleNextServeHTTP(w, r.WithContext(ctx), "192.0.2.24")
+	}))
+	defer server.Close()
+	conn, err := net.Dial("tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: example\r\nContent-Length: 1024\r\n\r\nx"); err != nil {
+		t.Fatal(err)
+	}
+	cancel := <-cancelReady
+	select {
+	case <-readStarted:
+	case <-time.After(time.Second):
+		t.Fatal("network body read never started")
+	}
+	cancel()
+	response, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusRequestTimeout {
+		t.Fatal("cancellation status changed", response.StatusCode)
+	}
+	waitNetworkInspectionRelease(t)
 }

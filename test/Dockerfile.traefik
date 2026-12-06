@@ -5,11 +5,11 @@
 # Called by: test/docker-compose.yml
 # Calls: Traefik local plugin loader
 ###############################################################################
-FROM golang:1.27.3-trixie AS fixture-build
+FROM golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS fixture-build
 COPY test/upload-fixture/main.go /src/main.go
 RUN CGO_ENABLED=0 go build -trimpath -o /out/upload-fixture /src/main.go
 
-FROM traefik:v3.7.16
+FROM traefik:v3.8.0@sha256:00c9734983e74ae35a1fc18eaee9e9da13f3dde95c4e45b3b8c3b60e0dbd2d17
 RUN mkdir -p /run/fixture-dynamic
 COPY --from=fixture-build /out/upload-fixture /usr/local/bin/pareflux-upload-fixture
 

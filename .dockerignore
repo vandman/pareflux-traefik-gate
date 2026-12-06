@@ -1,4 +1,19 @@
+###############################################################################
+# Private build-context exclusions
+# FR: Exclut les notes et contextes locaux afin de ne pas les embarquer dans les images.
+# EN: Excludes local notes and context so they are never bundled in images.
+# Called by: Docker build context preparation
+# Calls: Docker ignore pattern matching
+###############################################################################
 .git
 .local
 *.out
 coverage*
+
+# FR: Notes et contexte privés exclus des images.
+# EN: Exclude private working notes and context from images.
+.local/
+maintainers/benchmarks.EN.md
+maintainers/benchmarks.FR.md
+maintainers/publication.EN.md
+maintainers/publication.FR.md

@@ -105,3 +105,24 @@ for prefix in ['reload-a', 'reload-b', 'reload-c']:
         assert stats().get(previous, 0) == old, ('Obsolete engine still polls after reload', previous)
     previous = key
 print('PASS: real Traefik credential reloads stop obsolete workers, ignore unsupported decisions and sign exact-engine discovery')
+
+# FR: Exerce les consultations live interprétées avec la véritable LAPI CrowdSec.
+# EN: Exercises interpreted live lookups against the real CrowdSec LAPI.
+live_options = {**options, 'crowdsecMode': 'live', 'crowdsecLapiHost': 'crowdsec:8080',
+                'crowdsecLapiKey': 'test-gate-key'}
+live_config = {'http': {'middlewares': {'live': {'plugin': {'pareflux': live_options}}},
+                       'routers': {'live': {'entryPoints': ['web'], 'rule': 'Host(`live.pareflux.localhost`)',
+                                            'middlewares': ['live'], 'service': 'live'}},
+                       'services': {'live': {'loadBalancer': {'servers': [{'url': 'http://upload-fixture:8080'}]}}}}}
+subprocess.run(compose + ['exec', '-T', 'traefik', 'sh', '-c',
+               'cat > /run/fixture-dynamic/live.tmp && mv /run/fixture-dynamic/live.tmp /run/fixture-dynamic/live.yaml'],
+               input=json.dumps(live_config).encode(), check=True, capture_output=True)
+live_ready = False
+for attempt in range(50):
+    time.sleep(.2)
+    status, _ = get('live.pareflux.localhost', '/')
+    if status == 200:
+        live_ready = True
+        break
+assert live_ready, ('Native live LAPI lookup failed', status)
+print('PASS: real Traefik/Yaegi live lookups use CrowdSec LAPI successfully')

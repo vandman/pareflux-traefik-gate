@@ -292,19 +292,23 @@ func New(ctx context.Context, next http.Handler, config *configuration.Config, n
 			Transport: &http.Transport{
 				MaxIdleConns:        maxIdleConnections,
 				MaxIdleConnsPerHost: maxIdlePerHost,
+				MaxConnsPerHost:     maxLiveQueries,
 				IdleConnTimeout:     90 * time.Second,
 				TLSClientConfig:     tlsConfig,
 			},
-			Timeout: time.Duration(config.HTTPTimeoutSeconds) * time.Second,
+			Timeout:       time.Duration(config.HTTPTimeoutSeconds) * time.Second,
+			CheckRedirect: rejectSecurityRedirect,
 		},
 		httpAppsecClient: &http.Client{
 			Transport: &http.Transport{
 				MaxIdleConns:        maxIdleConnections,
 				MaxIdleConnsPerHost: maxIdlePerHost,
+				MaxConnsPerHost:     maxLiveQueries,
 				IdleConnTimeout:     90 * time.Second,
 				TLSClientConfig:     tlsAppsecConfig,
 			},
-			Timeout: time.Duration(appsecTimeoutSeconds) * time.Second,
+			Timeout:       time.Duration(appsecTimeoutSeconds) * time.Second,
+			CheckRedirect: rejectSecurityRedirect,
 		},
 		cacheClient:   &cache.Client{},
 		captchaClient: &captcha.Client{},
@@ -408,10 +412,11 @@ func (bouncer *Bouncer) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		bouncer.handleBanServeHTTP(rw, req, remoteIP, configuration.ReasonTECH)
 		return
 	}
-	// if our IP is in the trusted list we bypass the next checks
+	// FR: Une IP de confiance saute les bans IP mais reste inspectée par AppSec.
+	// EN: A trusted IP skips IP bans but remains subject to AppSec inspection.
 	bouncer.log.Debug(fmt.Sprintf("ServeHTTP ip:%s isTrusted:%v", remoteIP, isTrusted))
 	if isTrusted {
-		bouncer.next.ServeHTTP(rw, req)
+		bouncer.handleNextServeHTTP(rw, req, remoteIP)
 		return
 	}
 
@@ -472,14 +477,26 @@ func (bouncer *Bouncer) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 			bouncer.handleNextServeHTTP(rw, req, remoteIP)
 		}
 	} else {
-		value, err := handleNoStreamCache(bouncer, remoteIP)
-		if err != nil {
+		value, err := liveDecision(req.Context(), bouncer, remoteIP)
+		// FR: Seul le contexte visiteur distingue son départ d'un timeout HTTP amont.
+		// EN: Only the visitor context distinguishes departure from an upstream HTTP timeout.
+		if req.Context().Err() != nil {
+			return
+		}
+		if errors.Is(err, errLiveCapacity) {
+			rw.Header().Set("Retry-After", "1")
+			rw.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if err != nil && !errors.Is(err, errLiveBanned) {
 			bouncer.log.Debug("handleNoStreamCache:crowdsecQuery " + err.Error())
+			bouncer.handleBanServeHTTP(rw, req, remoteIP, configuration.ReasonTECH)
+			return
 		}
 		if value == cache.NoBannedValue {
 			bouncer.handleNextServeHTTP(rw, req, remoteIP)
 		} else {
-			bouncer.log.Debug(fmt.Sprintf("ServeHTTP:handleNoStreamCache ip:%s isBanned:%v %s", remoteIP, value, err.Error()))
+			bouncer.log.Debug(fmt.Sprintf("ServeHTTP:handleNoStreamCache ip:%s isBanned:%v", remoteIP, value))
 			bouncer.handleRemediationServeHTTP(rw, req, remoteIP, value)
 		}
 	}
@@ -592,6 +609,10 @@ func (bouncer *Bouncer) handleRemediationServeHTTP(rw http.ResponseWriter, req *
 	bouncer.handleBanServeHTTP(rw, req, remoteIP, configuration.ReasonLAPI)
 }
 
+// handleNextServeHTTP inspects requests and preserves server deadlines unless explicitly overridden.
+// FR: Une inspection refusée interrompt la lecture réseau avant de libérer ses quotas.
+// EN: A refused inspection interrupts network reads before releasing its quotas.
+// Called by: ServeHTTP; Calls: appsecQuery, ResponseController, releaseInspectionBody, next.ServeHTTP.
 func (bouncer *Bouncer) handleNextServeHTTP(rw http.ResponseWriter, req *http.Request, remoteIP string) {
 	if bouncer.appsecEnabled {
 		controller := http.NewResponseController(rw)
@@ -604,7 +625,11 @@ func (bouncer *Bouncer) handleNextServeHTTP(rw http.ResponseWriter, req *http.Re
 			_ = controller.SetReadDeadline(started.Add(budget))
 		}
 		err := appsecQuery(bouncer, remoteIP, req)
-		if bouncer.appsecReadTimeout > 0 {
+		// FR: Close peut attendre le mutex de Body.Read ; expirer le transport débloque le lecteur.
+		// EN: Close may wait for Body.Read's mutex; expiring the transport unblocks that reader.
+		if err != nil {
+			_ = controller.SetReadDeadline(time.Now())
+		} else if bouncer.appsecReadTimeout > 0 {
 			_ = controller.SetReadDeadline(started.Add(bouncer.appsecReadTimeout))
 		}
 		defer releaseInspectionBody(req)
@@ -700,8 +725,23 @@ func handleMetricsTicker(bouncer *Bouncer) {
 	}
 }
 
-// We are now in none or live mode.
+// handleNoStreamCache supports standalone lookups without a visitor context.
+// FR: Les appels HTTP des visiteurs passent par liveDecision pour respecter leurs annulations.
+// EN: Visitor HTTP calls use liveDecision to preserve their cancellation.
+// Called by: standalone callers; Calls: queryLiveDecision.
 func handleNoStreamCache(bouncer *Bouncer, remoteIP string) (string, error) {
+	return queryLiveDecision(context.Background(), bouncer, remoteIP)
+}
+
+// FR: Ce marqueur distingue une décision valide des erreurs techniques sans changer le résultat historique.
+// EN: This marker distinguishes valid decisions from technical errors without changing the historical result.
+var errLiveBanned = errors.New("handleNoStreamCache:banned")
+
+// queryLiveDecision binds a single LAPI lookup to its requesting client.
+// FR: Une annulation du visiteur arrête la consultation et ne remplit pas le cache.
+// EN: Visitor cancellation stops the lookup without populating the cache.
+// Called by: liveDecision, handleNoStreamCache; Calls: crowdsecQueryConsumeContext.
+func queryLiveDecision(ctx context.Context, bouncer *Bouncer, remoteIP string) (string, error) {
 	isLiveMode := bouncer.crowdsecMode == configuration.LiveMode
 	routeURL := url.URL{
 		Scheme:   bouncer.crowdsecScheme,
@@ -709,7 +749,7 @@ func handleNoStreamCache(bouncer *Bouncer, remoteIP string) (string, error) {
 		Path:     bouncer.crowdsecPath + crowdsecLapiRoute,
 		RawQuery: url.Values{"ip": []string{remoteIP}}.Encode(),
 	}
-	body, err := crowdsecQuery(bouncer, routeURL.String(), nil)
+	body, err := crowdsecQueryConsumeContext(ctx, bouncer, routeURL.String(), nil, true, nil)
 	if err != nil {
 		return cache.BannedValue, err
 	}
@@ -756,7 +796,7 @@ func handleNoStreamCache(bouncer *Bouncer, remoteIP string) (string, error) {
 	case "captcha":
 		value = cache.CaptchaValue
 	default:
-		bouncer.log.Info("handleStreamCache:unknownType " + decision.Type)
+		bouncer.log.Warn("queryLiveDecision:unknownType " + decision.Type)
 	}
 	if isLiveMode && bouncer.defaultDecisionTimeout > 0 {
 		durationSecond := int64(duration.Seconds())
@@ -768,7 +808,7 @@ func handleNoStreamCache(bouncer *Bouncer, remoteIP string) (string, error) {
 	if bouncer.engine != nil {
 		atomic.StoreInt64(&bouncer.engine.lastLiveSuccess, time.Now().Unix())
 	}
-	return value, errors.New("handleNoStreamCache:banned")
+	return value, errLiveBanned
 }
 
 // /////////////////////////////////////////////////////////////////////////////
@@ -885,14 +925,35 @@ func crowdsecQueryWithRefresh(bouncer *Bouncer, stringURL string, data []byte, a
 // EN: The consumer runs only after HTTP validation, under the client's total timeout.
 // Called by: crowdsecQueryWithRefresh, handleStreamCache; Calls: HTTP client and consumer.
 func crowdsecQueryConsume(bouncer *Bouncer, stringURL string, data []byte, allowTokenRefresh bool, consume func(io.Reader) error) ([]byte, error) {
-	var req *http.Request
+	return crowdsecQueryConsumeContext(context.Background(), bouncer, stringURL, data, allowTokenRefresh, consume)
+}
+
+// crowdsecQueryConsumeContext combines client cancellation with engine shutdown.
+// FR: Les synchronisations de fond restent liées au moteur et les appels live au visiteur.
+// EN: Background synchronization follows engine lifetime and live calls follow the visitor.
+// Called by: queryLiveDecision, crowdsecQueryConsume; Calls: HTTP client, bounded consumer.
+func crowdsecQueryConsumeContext(ctx context.Context, bouncer *Bouncer, stringURL string, data []byte, allowTokenRefresh bool, consume func(io.Reader) error) ([]byte, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if bouncer.engine != nil {
+		stop := context.AfterFunc(bouncer.engine.ctx, cancel)
+		defer stop()
+		if bouncer.engine.ctx.Err() != nil {
+			cancel()
+		}
+	}
+
+	method := http.MethodGet
+	var requestBody io.Reader
 	if len(data) > 0 {
-		req, _ = http.NewRequest(http.MethodPost, stringURL, bytes.NewBuffer(data))
-	} else {
-		req, _ = http.NewRequest(http.MethodGet, stringURL, nil)
+		method = http.MethodPost
+		requestBody = bytes.NewReader(data)
+	}
+	req, requestErr := http.NewRequestWithContext(ctx, method, stringURL, requestBody)
+	if requestErr != nil {
+		return nil, requestErr
 	}
 	if bouncer.engine != nil {
-		req = req.WithContext(bouncer.engine.ctx)
 		bouncer.engine.tokenMutex.Lock()
 	}
 	req.Header.Add(bouncer.crowdsecHeader, bouncer.crowdsecKey)
@@ -914,7 +975,7 @@ func crowdsecQueryConsume(bouncer *Bouncer, stringURL string, data []byte, allow
 		if errToken := getToken(bouncer); errToken != nil {
 			return nil, fmt.Errorf("crowdsecQuery:renewToken url:%s %w", stringURL, errToken)
 		}
-		return crowdsecQueryConsume(bouncer, stringURL, data, false, consume)
+		return crowdsecQueryConsumeContext(ctx, bouncer, stringURL, data, false, consume)
 	}
 
 	// Check if the status code starts with 2

@@ -11,10 +11,23 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 )
+
+// TestMissingCaptchaTemplate refuses activation before serving any request.
+// FR: Un modèle introuvable ne laisse pas un client actif avec un pointeur nul.
+// EN: A missing template cannot leave an active client with a nil template.
+// Called by: go test; Calls: Client.New.
+func TestMissingCaptchaTemplate(t *testing.T) {
+	c := &Client{}
+	err := c.New(slog.New(slog.NewTextHandler(io.Discard, nil)), &cache.Client{}, http.DefaultClient, "turnstile", "", "", "", "", "site", "secret", "", filepath.Join(t.TempDir(), "missing"), 60)
+	if err == nil || c.Valid {
+		t.Fatal("missing captcha template activated")
+	}
+}
 
 // TestCaptchaValidationBoundary checks successful challenges cannot redirect off-origin.
 // FR: Les formulaires trop grands ne déclenchent pas d'appel fournisseur.
