@@ -1,0 +1,69 @@
+###############################################################################
+# Resolve approved dependency updates
+# FR: Cloture uniquement les deux propositions deja integrees dans la version validee.
+# EN: Closes only the two proposals already incorporated in the verified release.
+# Called by: explicit maintainer push to this isolated maintenance branch
+# Calls: GitHub repository, Actions and pull request APIs with the job token
+###############################################################################
+name: Resolve incorporated dependency updates
+"on":
+  push:
+    branches: [maintenance/resolve-approved-dependabot-20261207]
+permissions:
+  contents: read
+  actions: read
+  pull-requests: write
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify incorporation before closing reviewed proposals
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const {owner, repo} = context.repo;
+            if (owner !== "vandman" || repo !== "pareflux-traefik-gate") {
+              throw new Error("Unexpected maintenance target");
+            }
+            const main = (await github.rest.git.getRef({owner, repo, ref: "heads/main"})).data.object.sha;
+            let tag = (await github.rest.git.getRef({owner, repo, ref: "tags/v0.1.30"})).data.object;
+            if (tag.type === "tag") {
+              tag = (await github.rest.git.getTag({owner, repo, tag_sha: tag.sha})).data.object;
+            }
+            if (main !== tag.sha) throw new Error("Main must match the approved release");
+            const file = (await github.rest.repos.getContent({owner, repo,
+              path: ".github/workflows/verify.yml", ref: main})).data;
+            const workflow = Buffer.from(file.content, "base64").toString("utf8");
+            for (const pin of [
+              "actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5",
+              "actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec"
+            ]) {
+              if (!workflow.includes(pin)) throw new Error("An approved pin is absent");
+            }
+            const runs = (await github.rest.actions.listWorkflowRunsForRepo({owner, repo,
+              branch: "main", head_sha: main, event: "push", status: "success", per_page: 100})).data.workflow_runs;
+            if (!runs.some(run => run.head_sha === main && run.name === "Verify public contribution" &&
+                run.conclusion === "success")) throw new Error("Release verification has not succeeded");
+            const approved = [
+              {number: 2, sha: "81e05656756041265c204867ea940799b5533448"},
+              {number: 3, sha: "65fa479225388ba0531ce162e506c849437c5e25"}
+            ];
+            const pending = [];
+            for (const entry of approved) {
+              const pr = (await github.rest.pulls.get({owner, repo, pull_number: entry.number})).data;
+              if (pr.state === "closed") continue;
+              if (pr.user.login !== "dependabot[bot]" || pr.head.sha !== entry.sha || pr.base.ref !== "main") {
+                throw new Error("Proposal differs from the reviewed candidate");
+              }
+              const files = (await github.rest.pulls.listFiles({owner, repo, pull_number: entry.number})).data;
+              if (files.length !== 1 || files[0].filename !== ".github/workflows/verify.yml" ||
+                  files[0].additions !== 1 || files[0].deletions !== 1) {
+                throw new Error("Unexpected proposal scope");
+              }
+              pending.push(entry.number);
+            }
+            for (const number of pending) {
+              await github.rest.pulls.update({owner, repo, pull_number: number, state: "closed"});
+              core.notice(`Closed PR #${number}: incorporated into verified release v0.1.30`);
+            }
