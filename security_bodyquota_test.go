@@ -138,7 +138,15 @@ func TestReaderAdmissionAndCleanup(t *testing.T) {
 		wg.Wait()
 		waitInspectionBytes(t, 0)
 		deadline := time.Now().Add(3 * time.Second)
-		for runtime.NumGoroutine() > before+4 && time.Now().Before(deadline) {
+		// FR: Les octets et lecteurs sont libérés avant les quotas clients ; attendre tous les états.
+		// EN: Bytes and reader slots are released before client quotas; wait for every cleanup state.
+		for time.Now().Before(deadline) {
+			inspectionClients.Lock()
+			clientsReleased := len(inspectionClients.counts) == 0
+			inspectionClients.Unlock()
+			if len(inspectionReads) == 0 && clientsReleased && runtime.NumGoroutine() <= before+4 {
+				break
+			}
 			time.Sleep(time.Millisecond)
 		}
 		if len(inspectionReads) != 0 || runtime.NumGoroutine() > before+4 {
